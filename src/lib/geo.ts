@@ -1,3 +1,4 @@
+import { apiUrl } from '../config/runtime.ts';
 import type { Stop } from '../types/models.ts';
 
 export const DEFAULT_OSM_TILE_URL =
@@ -126,7 +127,7 @@ export async function fetchOsrmRoute(
   try {
     const params = new URLSearchParams({ coords, routingProvider });
     if (osrmBaseUrl) params.set('baseUrl', osrmBaseUrl);
-    const res = await fetch(`/api/osrm/route?${params.toString()}`);
+    const res = await fetch(apiUrl(`/api/osrm/route?${params.toString()}`));
     if (!res.ok) throw new Error('Routing unavailable');
     const data = await res.json();
     const geom = data?.routes?.[0]?.geometry?.coordinates;

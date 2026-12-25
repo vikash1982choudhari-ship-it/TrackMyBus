@@ -249,7 +249,7 @@ const gpsPayloadSchema = z.object({
 
 const subscribeSchema = z.object({
   type: z.literal('subscribe'),
-  role: z.enum(['admin', 'driver', 'conductor', 'school_staff', 'parent']),
+  role: z.enum(['super_admin', 'principal', 'admin', 'teacher', 'driver', 'conductor', 'school_staff', 'parent']),
   busIds: z.array(z.string().max(128)).max(50).default([]),
 });
 
@@ -377,6 +377,70 @@ CREATE TABLE buses (
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
+
+  // Allowlisted CORS for decoupled Cloudflare Pages web host & Capacitor Android shell
+  const DEFAULT_ALLOWED_ORIGINS = new Set([
+    'https://localhost',
+    'http://localhost',
+    'capacitor://localhost',
+    'ionic://localhost',
+    'http://localhost:3000',
+    'http://127.0.0.1:3000',
+    'http://localhost:5173',
+  ]);
+  for (const raw of (process.env.CORS_ALLOWED_ORIGINS || '').split(',')) {
+    const trimmed = raw.trim().replace(/\/+$/, '');
+    if (trimmed && trimmed !== '*') {
+      DEFAULT_ALLOWED_ORIGINS.add(trimmed);
+    }
+  }
+  if (process.env.APP_URL) {
+    try {
+      DEFAULT_ALLOWED_ORIGINS.add(new URL(process.env.APP_URL).origin);
+    } catch {
+      // ignore malformed APP_URL
+    }
+  }
+
+  function isOriginAllowed(origin: string | undefined): boolean {
+    if (!origin) return true; // same-origin, server-to-server, curl, or mobile native
+    const normalized = origin.replace(/\/+$/, '');
+    if (DEFAULT_ALLOWED_ORIGINS.has(normalized)) return true;
+    // Allow exact preview subdomains of Cloudflare Pages when explicitly opted in via env
+    const pagesSuffix = (process.env.CORS_ALLOWED_PAGES_HOST || '').trim().toLowerCase();
+    if (pagesSuffix) {
+      try {
+        const u = new URL(normalized);
+        if (u.protocol === 'https:' && (u.hostname === pagesSuffix || u.hostname.endsWith(`.${pagesSuffix}`))) {
+          return true;
+        }
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  app.use('/api', (req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin) {
+      if (!isOriginAllowed(origin)) {
+        res.status(403).json({ error: 'Origin not allowed by CORS policy.' });
+        return;
+      }
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-Requested-With');
+    }
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
   app.use(express.json({ limit: '512kb' }));
   function broadcastToAuthorized(message: string, targetBusId?: string) {
     for (const client of Array.from(clients)) {
@@ -776,7 +840,17 @@ async function startServer() {
 
   // HTTP + WebSocket Server
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  const wss = new WebSocketServer({
+    server,
+    path: '/ws',
+    verifyClient: ({ origin }, cb) => {
+      if (isOriginAllowed(origin)) {
+        cb(true);
+      } else {
+        cb(false, 403, 'Forbidden origin');
+      }
+    },
+  });
 
   wss.on('connection', (ws) => {
     const meta: ClientMeta = {

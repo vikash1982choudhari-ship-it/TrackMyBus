@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, X } from 'lucide-react';
 import type { Bus, LiveGpsPacket, Route, Stop } from '../../types/models.ts';
 import { formatRelativeTime, getGpsFreshness } from '../../lib/geo.ts';
+import { apiUrl } from '../../config/runtime.ts';
 import { SchoolBusMapMarker } from './SchoolBusMapMarker.tsx';
 
 interface GoogleMapsAdapterProps {
@@ -56,7 +57,7 @@ export function GoogleMapsAdapter({
 
   useEffect(() => {
     let cancelled = false;
-    fetch('/api/maps/google-status')
+    fetch(apiUrl('/api/maps/google-status'))
       .then((r) => r.json())
       .then((data: { configured?: boolean; allowed?: boolean; usage?: { dailyLimitReached?: boolean; monthlyLimitReached?: boolean } }) => {
         if (cancelled) return;
@@ -94,9 +95,11 @@ export function GoogleMapsAdapter({
     return `color:green|label:S|${s.lat.toFixed(5)},${s.lng.toFixed(5)}`;
   }, [stops, highlightStopId]);
 
-  const imgSrc = `/api/maps/google-static?lat=${center.lat.toFixed(5)}&lng=${center.lng.toFixed(5)}&zoom=${zoom}${
-    markersParam ? `&markers=${encodeURIComponent(markersParam)}` : ''
-  }`;
+  const imgSrc = apiUrl(
+    `/api/maps/google-static?lat=${center.lat.toFixed(5)}&lng=${center.lng.toFixed(5)}&zoom=${zoom}${
+      markersParam ? `&markers=${encodeURIComponent(markersParam)}` : ''
+    }`
+  );
 
   if (errorMsg) {
     return (

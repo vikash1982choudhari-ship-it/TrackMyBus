@@ -8,3 +8,19 @@ coverage/
 !.env.example
 data/
 
+# Android signing secrets & local SDK paths (NEVER commit)
+*.jks
+*.keystore
+key.properties
+android/local.properties
+android/app/build/
+android/build/
+android/.gradle/
+android/app/google-services.json
+
+# Generated OTA / release outputs
+ota-out/
+*.apk
+*.aab
+release-checksums.txt
+

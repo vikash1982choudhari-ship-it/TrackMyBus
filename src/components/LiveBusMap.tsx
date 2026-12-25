@@ -3,6 +3,7 @@ import L from 'leaflet';
 import { AlertTriangle, Crosshair } from 'lucide-react';
 import type { MapProviderId, Stop } from '../types/models.ts';
 import type { UnifiedMapProps } from './map/MapProviderTypes.ts';
+import { apiUrl } from '../config/runtime.ts';
 import { GoogleMapsAdapter } from './map/GoogleMapsAdapter.tsx';
 import {
   buildSchoolBusPopupHtml,
@@ -95,7 +96,7 @@ export function LiveBusMap({
     if (usageLoggedRef.current === key) return;
     usageLoggedRef.current = key;
     if (effectiveProvider === 'osm') {
-      fetch('/api/maps/usage', {
+      fetch(apiUrl('/api/maps/usage'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ provider: 'osm', count: 1 }),

@@ -1,17 +1,25 @@
 {
   "name": "react-example",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
     "start": "tsx server.ts",
     "build": "vite build",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "clean": "rm -rf dist server.js ota-out",
+    "lint": "tsc --noEmit",
+    "version:sync": "node scripts/sync-version.mjs",
+    "ota:build": "node scripts/build-ota-bundle.mjs",
+    "android:configure": "node scripts/configure-android.mjs",
+    "cap:sync": "npx cap sync android"
   },
   "dependencies": {
+    "@capacitor/android": "^9.2.1",
+    "@capacitor/cli": "^9.2.1",
+    "@capacitor/core": "^9.2.1",
+    "@capgo/capacitor-updater": "^9.1.9",
     "@google/genai": "^2.4.0",
     "@tailwindcss/vite": "^4.3.3",
     "@types/leaflet": "^1.9.23",

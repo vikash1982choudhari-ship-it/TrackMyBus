@@ -1,0 +1,177 @@
+name: Build TrackMyBus Android APK
+
+on:
+  workflow_call:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_channel:
+        description: 'Build channel'
+        type: choice
+        options:
+          - production
+          - staging
+        default: production
+
+permissions:
+  contents: write
+
+concurrency:
+  group: trackmybus-android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android-apk:
+    name: Build Capacitor Android APK (com.trackmybus.app)
+    runs-on: ubuntu-latest
+    env:
+      VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
+      VITE_WS_BASE_URL: ${{ secrets.VITE_WS_BASE_URL }}
+      VITE_OTA_MANIFEST_URL: ${{ secrets.VITE_OTA_MANIFEST_URL }}
+      VITE_DEMO_MODE: ${{ vars.VITE_DEMO_MODE || 'true' }}
+      VITE_OSM_TILE_URL: ${{ vars.VITE_OSM_TILE_URL || 'https://tile.openstreetmap.org/{z}/{x}/{y}.png' }}
+      VITE_OSRM_BASE_URL: ${{ vars.VITE_OSRM_BASE_URL || 'https://router.project-osrm.org' }}
+      VITE_APP_CHANNEL: ${{ inputs.release_channel || 'production' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Setup Java 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Cache Gradle packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('android/**/*.gradle*', 'package.json') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Install npm dependencies
+        run: npm ci || npm install --no-audit --no-fund
+
+      - name: Compute & sync Version Name + Version Code
+        id: ver
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG_VER="${GITHUB_REF_NAME#v}"
+            node scripts/sync-version.mjs --version="$TAG_VER" > /tmp/android-version.json
+          else
+            node scripts/sync-version.mjs > /tmp/android-version.json
+          fi
+          cat /tmp/android-version.json
+          echo "version_name=$(node -p "require('/tmp/android-version.json').versionName")" >> "$GITHUB_OUTPUT"
+          echo "version_code=$(node -p "require('/tmp/android-version.json').versionCode")" >> "$GITHUB_OUTPUT"
+
+      - name: Build production web assets
+        run: npm run build
+
+      - name: Add/Sync Capacitor Android platform
+        run: |
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Apply permanent package ID, permissions, icons & env-based signing
+        run: |
+          node scripts/configure-android.mjs
+          node scripts/sync-version.mjs
+
+      - name: Check signing secrets & prepare ephemeral keystore
+        id: signing
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KS_B64" ] && [ -n "$KS_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
+            echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/trackmybus-release.jks"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "keystore_path=$RUNNER_TEMP/trackmybus-release.jks" >> "$GITHUB_OUTPUT"
+            echo "Signing secrets detected — building signed Release APK."
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Android signing secrets not configured yet. Building DEBUG verification APK only (NOT for Play Store/production distribution)."
+          fi
+
+      - name: Build Android APK with Gradle
+        id: gradle
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ steps.signing.outputs.keystore_path }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
+            ./gradlew assembleRelease --no-daemon
+            SRC_APK="app/build/outputs/apk/release/app-release.apk"
+            OUT_NAME="TrackMyBus-v${{ steps.ver.outputs.version_name }}-b${{ steps.ver.outputs.version_code }}-signed.apk"
+          else
+            ./gradlew assembleDebug --no-daemon
+            SRC_APK="app/build/outputs/apk/debug/app-debug.apk"
+            OUT_NAME="TrackMyBus-v${{ steps.ver.outputs.version_name }}-b${{ steps.ver.outputs.version_code }}-DEBUG-UNSIGNED-TEST.apk"
+          fi
+          mkdir -p "$GITHUB_WORKSPACE/apk-out"
+          cp "$SRC_APK" "$GITHUB_WORKSPACE/apk-out/$OUT_NAME"
+          (cd "$GITHUB_WORKSPACE/apk-out" && sha256sum "$OUT_NAME" > release-checksums.txt)
+          cat "$GITHUB_WORKSPACE/apk-out/release-checksums.txt"
+          echo "apk_file=$OUT_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Always wipe ephemeral keystore from runner
+        if: always()
+        run: rm -f "$RUNNER_TEMP/trackmybus-release.jks"
+
+      - name: Upload APK to GitHub Actions Artifacts (30 days)
+        uses: actions/upload-artifact@v4
+        with:
+          name: TrackMyBus-APK-v${{ steps.ver.outputs.version_name }}-b${{ steps.ver.outputs.version_code }}
+          path: apk-out/
+          retention-days: 30
+
+      - name: Publish Signed APK to GitHub Releases
+        if: steps.signing.outputs.signed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: apk-v${{ steps.ver.outputs.version_name }}-${{ steps.ver.outputs.version_code }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" apk-out/* --clobber
+          else
+            gh release create "$TAG" apk-out/* \
+              --title "TrackMyBus Android v${{ steps.ver.outputs.version_name }} (Build ${{ steps.ver.outputs.version_code }})" \
+              --notes "Signed Android APK for package \`com.trackmybus.app\`. Verify integrity using \`release-checksums.txt\`." \
+              --latest
+          fi
+
+      - name: Write Android Build Summary
+        run: |
+          echo "### TrackMyBus Android APK Build Summary" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Package ID: \`com.trackmybus.app\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Version Name: \`${{ steps.ver.outputs.version_name }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Version Code: \`${{ steps.ver.outputs.version_code }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- File: \`${{ steps.gradle.outputs.apk_file }}\`" >> "$GITHUB_STEP_SUMMARY"
+          if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
+            echo "- Signing: **Signed Release APK** (verified via GitHub Secrets keystore)" >> "$GITHUB_STEP_SUMMARY"
+            echo "- Download: GitHub Actions Artifact & GitHub Releases (latest)" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "- Signing: **DEBUG TEST APK ONLY** — add \`ANDROID_KEYSTORE_BASE64\`, \`ANDROID_KEYSTORE_PASSWORD\`, \`ANDROID_KEY_ALIAS\`, and \`ANDROID_KEY_PASSWORD\` to GitHub Secrets for permanent signed releases." >> "$GITHUB_STEP_SUMMARY"
+          fi

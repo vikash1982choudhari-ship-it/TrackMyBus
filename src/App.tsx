@@ -34,7 +34,14 @@ import { useSchoolData } from './hooks/useSchoolData.ts';
 import { useDemoSchoolData } from './hooks/useDemoSchoolData.ts';
 import { useLiveSocket } from './hooks/useLiveSocket.ts';
 import { BRAND } from './config/brand.ts';
+import { apiUrl } from './config/runtime.ts';
 import { DEMO_MODE, DEMO_SCHOOL_ID, buildDemoAuthUser } from './config/demo.ts';
+import {
+  checkForSelfHostedOtaUpdate,
+  markOtaBundleReady,
+  type OtaUpdateStatus,
+} from './lib/otaUpdater.ts';
+import { UpdateNoticeBanner } from './components/UpdateNoticeBanner.tsx';
 import { DemoRoleSelector } from './components/DemoRoleSelector.tsx';
 import { TrackMyBusLogo } from './components/TrackMyBusLogo.tsx';
 import { SplashScreen } from './components/SplashScreen.tsx';
@@ -131,6 +138,18 @@ function AppInner() {
   const [showChangePassword, setShowChangePassword] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [otaStatus, setOtaStatus] = useState<OtaUpdateStatus>({ kind: 'idle' });
+
+  // Confirm to Capacitor OTA updater that this bundle mounted cleanly (prevents auto-rollback)
+  useEffect(() => {
+    void markOtaBundleReady();
+    const timer = window.setTimeout(() => {
+      void checkForSelfHostedOtaUpdate().then((status) => {
+        if (status.kind !== 'idle') setOtaStatus(status);
+      });
+    }, 3500);
+    return () => window.clearTimeout(timer);
+  }, []);
 
   useEffect(() => {
     const syncRoute = () => setOnSuperRoute(isHiddenSuperAdminRoute());
@@ -173,7 +192,7 @@ function AppInner() {
 
     try {
       const healthCheck = (async () => {
-        const res = await fetch('/api/health', { cache: 'no-store' });
+        const res = await fetch(apiUrl('/api/health'), { cache: 'no-store' });
         if (!res.ok) {
           throw new Error(`Service health check returned HTTP ${res.status}.`);
         }
@@ -904,6 +923,8 @@ function AppInner() {
             {data.dataError}
           </div>
         )}
+
+        <UpdateNoticeBanner status={otaStatus} />
 
         {/* Persistent Temporary Demo Mode Strip */}
         {DEMO_MODE && (

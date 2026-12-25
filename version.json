@@ -1,0 +1,8 @@
+{
+  "appName": "TrackMyBus",
+  "androidPackageId": "com.trackmybus.app",
+  "versionName": "1.0.0",
+  "versionCodeBase": 10000,
+  "minNativeVersion": 10000,
+  "channel": "production"
+}

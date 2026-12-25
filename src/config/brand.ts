@@ -1,7 +1,9 @@
+import { APP_VERSION } from './version.ts';
+
 export const BRAND = {
   name: 'TrackMyBus',
   tagline: 'Live School Bus Tracking',
-  version: '1.0.0',
+  version: APP_VERSION.versionName,
   logoSrc: '/trackmybus-logo.svg',
   logoAlt: 'TrackMyBus official yellow school bus inside blue location pin logo',
   colors: {

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { apiUrl, getWebSocketUrl } from '../config/runtime.ts';
 import type { DriverGpsState, GpsSourceType, LiveGpsPacket, UserRole } from '../types/models.ts';
 
 export interface SocketEventNotice {
@@ -157,7 +158,7 @@ export function useLiveSocket(
       const controller = new AbortController();
       const timeoutId = window.setTimeout(() => controller.abort(), 8000);
       try {
-        const res = await fetch('/api/demo-gps/update', {
+        const res = await fetch(apiUrl('/api/demo-gps/update'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           signal: controller.signal,
@@ -292,8 +293,7 @@ export function useLiveSocket(
       return;
     }
 
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = `${protocol}//${window.location.host}/ws`;
+    const url = getWebSocketUrl('/ws');
     let socket: WebSocket;
     try {
       socket = new WebSocket(url);
@@ -390,7 +390,7 @@ export function useLiveSocket(
     const fetchState = async () => {
       try {
         const res = await fetch(
-          `/api/demo-gps/state?schoolId=${encodeURIComponent(demoSchoolId)}`,
+          apiUrl(`/api/demo-gps/state?schoolId=${encodeURIComponent(demoSchoolId)}`),
           { cache: 'no-store' }
         );
         if (!res.ok) {
@@ -415,7 +415,7 @@ export function useLiveSocket(
 
     if (typeof EventSource !== 'undefined') {
       const es = new EventSource(
-        `/api/demo-gps/stream?schoolId=${encodeURIComponent(demoSchoolId)}`
+        apiUrl(`/api/demo-gps/stream?schoolId=${encodeURIComponent(demoSchoolId)}`)
       );
       sseRef.current = es;
 
@@ -464,7 +464,7 @@ export function useLiveSocket(
     const poll = async () => {
       try {
         const res = await fetch(
-          `/api/demo-gps/state?schoolId=${encodeURIComponent(demoSchoolId)}`,
+          apiUrl(`/api/demo-gps/state?schoolId=${encodeURIComponent(demoSchoolId)}`),
           { cache: 'no-store' }
         );
         if (!res.ok) {
@@ -570,7 +570,7 @@ export function useLiveSocket(
     ) => {
       if (!demoMode) return;
       try {
-        await fetch('/api/demo-gps/stop', {
+        await fetch(apiUrl('/api/demo-gps/stop'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -594,7 +594,7 @@ export function useLiveSocket(
     if (!demoMode) return;
     try {
       const res = await fetch(
-        `/api/demo-gps/state?schoolId=${encodeURIComponent(demoSchoolId)}`,
+        apiUrl(`/api/demo-gps/state?schoolId=${encodeURIComponent(demoSchoolId)}`),
         { cache: 'no-store' }
       );
       setLastHttpStatus(res.status);

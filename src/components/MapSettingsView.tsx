@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { apiUrl } from '../config/runtime.ts';
 import {
   Activity,
   AlertTriangle,
@@ -95,7 +96,7 @@ export function MapSettingsView({
         monthlyLimit: form.googleMonthlyLimit,
         alertThresholdPct: form.googleAlertThresholdPct,
       });
-      const res = await fetch(`/api/maps/config?${q.toString()}`);
+      const res = await fetch(apiUrl(`/api/maps/config?${q.toString()}`));
       if (res.ok) {
         setBackendConfig((await res.json()) as MapBackendConfig);
       }
@@ -115,7 +116,7 @@ export function MapSettingsView({
     setError('');
     setTestResult(null);
     try {
-      const res = await fetch('/api/maps/test', {
+      const res = await fetch(apiUrl('/api/maps/test'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

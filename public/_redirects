@@ -1,0 +1,3 @@
+# Cloudflare Pages SPA fallback routing (preserve real static files & /ota/*)
+/ota/*  /ota/:splat  200
+/*      /index.html  200

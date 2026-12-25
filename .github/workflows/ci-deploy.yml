@@ -1,0 +1,205 @@
+name: TrackMyBus Smart CI & Live Deploy
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      force_android_build:
+        description: 'Force a full Android APK build even without native changes'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: trackmybus-main-deploy-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  detect-changes:
+    name: Detect Web vs Native Changes
+    runs-on: ubuntu-latest
+    outputs:
+      web_changed: ${{ steps.filter.outputs.web }}
+      native_changed: ${{ steps.filter.outputs.native }}
+      backend_changed: ${{ steps.filter.outputs.backend }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Classify changed paths
+        id: filter
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "web=true" >> "$GITHUB_OUTPUT"
+            echo "backend=true" >> "$GITHUB_OUTPUT"
+            echo "native=${{ inputs.force_android_build && 'true' || 'false' }}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          BEFORE="${{ github.event.before }}"
+          if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+            echo "web=true" >> "$GITHUB_OUTPUT"
+            echo "backend=true" >> "$GITHUB_OUTPUT"
+            echo "native=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          CHANGED=$(git diff --name-only "$BEFORE" "${{ github.sha }}" || true)
+          echo "Changed files:"
+          echo "$CHANGED"
+
+          WEB="false"
+          NATIVE="false"
+          BACKEND="false"
+
+          if echo "$CHANGED" | grep -qE '^(src/|public/|index\.html|vite\.config\.ts|tsconfig\.json|package\.json|version\.json)'; then
+            WEB="true"
+          fi
+          if echo "$CHANGED" | grep -qE '^(server\.ts|server/|render\.yaml|package\.json)'; then
+            BACKEND="true"
+          fi
+          if echo "$CHANGED" | grep -qE '^(capacitor\.config\.ts|android/|scripts/configure-android\.mjs|package\.json|package-lock\.json|bun\.lock|version\.json|public/pwa-.*\.png|public/android-adaptive-.*\.png|public/trackmybus-logo.*\.svg|\.github/workflows/android-apk\.yml)'; then
+            NATIVE="true"
+          fi
+
+          # Ensure manual doc-only commits do not waste Free Actions minutes
+          echo "web=$WEB" >> "$GITHUB_OUTPUT"
+          echo "backend=$BACKEND" >> "$GITHUB_OUTPUT"
+          echo "native=$NATIVE" >> "$GITHUB_OUTPUT"
+
+  web-build-and-deploy:
+    name: Build Web, Publish OTA & Deploy Cloudflare Pages
+    needs: detect-changes
+    if: needs.detect-changes.outputs.web_changed == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
+      VITE_WS_BASE_URL: ${{ secrets.VITE_WS_BASE_URL }}
+      VITE_OTA_MANIFEST_URL: ${{ secrets.VITE_OTA_MANIFEST_URL }}
+      VITE_DEMO_MODE: ${{ vars.VITE_DEMO_MODE || 'true' }}
+      VITE_OSM_TILE_URL: ${{ vars.VITE_OSM_TILE_URL || 'https://tile.openstreetmap.org/{z}/{x}/{y}.png' }}
+      VITE_OSRM_BASE_URL: ${{ vars.VITE_OSRM_BASE_URL || 'https://router.project-osrm.org' }}
+      VITE_APP_CHANNEL: production
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install dependencies
+        run: npm ci || npm install --no-audit --no-fund
+
+      - name: Sync version metadata
+        id: ver
+        run: |
+          node scripts/sync-version.mjs > /tmp/version.json
+          cat /tmp/version.json
+          VER_NAME=$(node -p "require('/tmp/version.json').versionName")
+          VER_CODE=$(node -p "require('/tmp/version.json').versionCode")
+          echo "version_name=$VER_NAME" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VER_CODE" >> "$GITHUB_OUTPUT"
+          echo "ota_tag=ota-v${VER_NAME}-${VER_CODE}" >> "$GITHUB_OUTPUT"
+
+      - name: TypeScript check (lint)
+        run: npm run lint
+
+      - name: Build production web bundle
+        run: npm run build
+
+      - name: Package OTA bundle & generate SHA-256 manifest
+        env:
+          OTA_RELEASE_TAG: ${{ steps.ver.outputs.ota_tag }}
+          OTA_VERSION_NAME: ${{ steps.ver.outputs.version_name }}
+        run: node scripts/build-ota-bundle.mjs
+
+      - name: Upload OTA bundle to GitHub Actions Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: trackmybus-ota-${{ steps.ver.outputs.version_name }}-${{ steps.ver.outputs.version_code }}
+          path: ota-out/
+          retention-days: 14
+
+      - name: Publish OTA bundle to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ver.outputs.ota_tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" ota-out/* --clobber
+          else
+            gh release create "$TAG" ota-out/* \
+              --title "TrackMyBus OTA v${{ steps.ver.outputs.version_name }} (Build ${{ steps.ver.outputs.version_code }})" \
+              --notes "Automated self-hosted OTA web bundle with SHA-256 verification and automatic rollback support. Compatible native builds check /ota/manifest.json." \
+              --latest=false
+          fi
+
+      - name: Check Cloudflare Pages secrets
+        id: cf_check
+        env:
+          HAS_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN != '' && 'true' || 'false' }}
+          HAS_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID != '' && 'true' || 'false' }}
+        run: |
+          if [ "$HAS_TOKEN" = "true" ] && [ "$HAS_ACCOUNT" = "true" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Cloudflare Pages secrets not set yet — skipping live deploy step."
+          fi
+
+      - name: Deploy Live Website to Cloudflare Pages
+        id: cf
+        if: steps.cf_check.outputs.enabled == 'true'
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy dist --project-name=${{ vars.CLOUDFLARE_PAGES_PROJECT || 'trackmybus' }} --branch=main
+
+      - name: Deployment Summary
+        env:
+          CF_ENABLED: ${{ steps.cf_check.outputs.enabled }}
+          CF_PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT || 'trackmybus' }}
+        run: |
+          echo "### TrackMyBus Web & OTA Pipeline" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Version: \`${{ steps.ver.outputs.version_name }}\` (Build \`${{ steps.ver.outputs.version_code }}\`)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- OTA Release Tag: \`${{ steps.ver.outputs.ota_tag }}\`" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$CF_ENABLED" = "true" ]; then
+            echo "- Cloudflare Pages Deploy: Executed for project \`$CF_PROJECT\`" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "- Cloudflare Pages Deploy: **SKIPPED** (add \`CLOUDFLARE_API_TOKEN\` and \`CLOUDFLARE_ACCOUNT_ID\` in GitHub Secrets to activate automatic live deploys)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  trigger-render-backend:
+    name: Trigger Render Backend Deploy Hook (Optional)
+    needs: detect-changes
+    if: needs.detect-changes.outputs.backend_changed == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Call Render Deploy Hook if configured
+        env:
+          HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: |
+          if [ -n "$HOOK_URL" ]; then
+            HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$HOOK_URL")
+            echo "Render deploy hook returned HTTP $HTTP_CODE"
+          else
+            echo "RENDER_DEPLOY_HOOK_URL not configured — Render autoDeploy handles main branch pushes directly once connected."
+          fi
+
+  build-android-apk:
+    name: Build Android APK (Native Changes Detected)
+    needs: detect-changes
+    if: needs.detect-changes.outputs.native_changed == 'true'
+    uses: ./.github/workflows/android-apk.yml
+    secrets: inherit

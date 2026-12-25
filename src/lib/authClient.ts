@@ -1,3 +1,5 @@
+import { apiUrl, getApiCredentialsMode } from '../config/runtime.ts';
+
 export type AppAuthRole =
   | 'super_admin'
   | 'principal'
@@ -153,10 +155,10 @@ async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
     headers.set('Authorization', `Bearer ${inMemoryAccessToken}`);
   }
 
-  const res = await fetch(path, {
+  const res = await fetch(apiUrl(path), {
     ...init,
     headers,
-    credentials: 'same-origin',
+    credentials: getApiCredentialsMode(),
     cache: 'no-store',
   });
 
