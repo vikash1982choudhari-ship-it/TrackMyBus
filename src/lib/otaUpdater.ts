@@ -11,6 +11,7 @@ export interface OtaManifest {
   versionCode: number;
   bundleVersion: string;
   minNativeVersion: number;
+  minNativeVersionName?: string;
   bundleUrl: string;
   apkDownloadUrl?: string;
   sha256: string;
@@ -43,10 +44,31 @@ export async function markOtaBundleReady(): Promise<void> {
   }
 }
 
+function isSafeHttpsUrl(raw?: string): boolean {
+  if (!raw) return false;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function compareSemver(a: string, b: string): number {
+  const pa = a.replace(/^v/, '').split('-')[0].split('.').map((n) => Number.parseInt(n, 10) || 0);
+  const pb = b.replace(/^v/, '').split('-')[0].split('.').map((n) => Number.parseInt(n, 10) || 0);
+  for (let i = 0; i < 3; i++) {
+    const diff = (pa[i] || 0) - (pb[i] || 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
 /**
  * Checks the self-hosted OTA manifest (served from Cloudflare Pages /ota/manifest.json),
- * verifies native compatibility (minNativeVersion gate), downloads compatible ZIP bundle
- * from GitHub Releases with SHA-256 verification, and queues it safely for next launch.
+ * verifies native compatibility (minNativeVersionName / minNativeVersion gate against the
+ * true native wrapper version), downloads compatible HTTPS ZIP bundles from GitHub Releases
+ * with strict SHA-256 verification, and queues them safely for the next launch.
  */
 export async function checkForSelfHostedOtaUpdate(): Promise<OtaUpdateStatus> {
   if (!isNativeAndroidApp()) {
@@ -57,7 +79,8 @@ export async function checkForSelfHostedOtaUpdate(): Promise<OtaUpdateStatus> {
   if (!manifestUrl) return { kind: 'idle' };
 
   try {
-    const res = await fetch(`${manifestUrl}?t=${Date.now()}`, { cache: 'no-store' });
+    const sep = manifestUrl.includes('?') ? '&' : '?';
+    const res = await fetch(`${manifestUrl}${sep}t=${Date.now()}`, { cache: 'no-store' });
     if (!res.ok) return { kind: 'idle' };
 
     const manifest = (await res.json()) as OtaManifest;
@@ -69,12 +92,22 @@ export async function checkForSelfHostedOtaUpdate(): Promise<OtaUpdateStatus> {
       return { kind: 'idle' };
     }
 
-    // Native compatibility gate: never apply an incompatible web bundle over an older APK
-    if (manifest.minNativeVersion > APP_VERSION.versionCode) {
+    const current = await CapacitorUpdater.current().catch(() => null);
+    const nativeVersionStr = (current?.native || '').trim();
+    const safeApkUrl = isSafeHttpsUrl(manifest.apkDownloadUrl) ? manifest.apkDownloadUrl : undefined;
+
+    // Native compatibility gate: prefer true native APK versionName from plugin over OTA bundle versionCode
+    const incompatibleBySemver =
+      Boolean(manifest.minNativeVersionName && nativeVersionStr) &&
+      compareSemver(nativeVersionStr, manifest.minNativeVersionName!) < 0;
+    const incompatibleByCode =
+      !nativeVersionStr && manifest.minNativeVersion > APP_VERSION.versionCode;
+
+    if (incompatibleBySemver || incompatibleByCode) {
       return {
         kind: 'apk_required',
         versionName: manifest.versionName,
-        apkDownloadUrl: manifest.apkDownloadUrl,
+        apkDownloadUrl: safeApkUrl,
         notes: manifest.releaseNotes,
       };
     }
@@ -83,11 +116,13 @@ export async function checkForSelfHostedOtaUpdate(): Promise<OtaUpdateStatus> {
       return { kind: 'idle' };
     }
 
-    if (!manifest.bundleUrl || !manifest.sha256) {
+    if (
+      !isSafeHttpsUrl(manifest.bundleUrl) ||
+      !/^[a-f0-9]{64}$/i.test(manifest.sha256 || '')
+    ) {
       return { kind: 'idle' };
     }
 
-    const current = await CapacitorUpdater.current().catch(() => null);
     if (current?.bundle?.version === manifest.bundleVersion) {
       return { kind: 'idle' };
     }
@@ -95,7 +130,7 @@ export async function checkForSelfHostedOtaUpdate(): Promise<OtaUpdateStatus> {
     const downloaded = await CapacitorUpdater.download({
       url: manifest.bundleUrl,
       version: manifest.bundleVersion,
-      checksum: manifest.sha256,
+      checksum: manifest.sha256.toLowerCase(),
     });
 
     // Queue safely for next background/launch transition so active bus tracking is never interrupted

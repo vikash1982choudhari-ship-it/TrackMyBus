@@ -210,6 +210,7 @@ interface LiveBusState {
 interface ClientMeta {
   ws: WebSocket;
   role: string;
+  schoolId?: string;
   busRooms: Set<string>;
 }
 
@@ -250,6 +251,7 @@ const gpsPayloadSchema = z.object({
 const subscribeSchema = z.object({
   type: z.literal('subscribe'),
   role: z.enum(['super_admin', 'principal', 'admin', 'teacher', 'driver', 'conductor', 'school_staff', 'parent']),
+  schoolId: z.string().min(1).max(64).optional(),
   busIds: z.array(z.string().max(128)).max(50).default([]),
 });
 
@@ -442,9 +444,17 @@ async function startServer() {
   });
 
   app.use(express.json({ limit: '512kb' }));
-  function broadcastToAuthorized(message: string, targetBusId?: string) {
+  function broadcastToAuthorized(message: string, targetBusId?: string, targetSchoolId?: string) {
     for (const client of Array.from(clients)) {
       if (client.ws.readyState !== WebSocket.OPEN) continue;
+      if (
+        client.role !== 'super_admin' &&
+        targetSchoolId &&
+        client.schoolId &&
+        client.schoolId !== targetSchoolId
+      ) {
+        continue;
+      }
       if (client.role === 'parent' && targetBusId && !client.busRooms.has(targetBusId)) {
         continue;
       }
@@ -457,8 +467,12 @@ async function startServer() {
   }
 
   const demoGpsHub = createDemoGpsHub((record) => {
-    liveBusState.set(record.busId, record);
-    broadcastToAuthorized(JSON.stringify({ type: 'gps:update', data: record }), record.busId);
+    liveBusState.set(`${record.schoolId}::${record.busId}`, record);
+    broadcastToAuthorized(
+      JSON.stringify({ type: 'gps:update', data: record }),
+      record.busId,
+      record.schoolId
+    );
   });
 
   app.use('/api', createAuthRouter());
@@ -873,10 +887,19 @@ async function startServer() {
         const sub = subscribeSchema.safeParse(parsed);
         if (sub.success) {
           meta.role = sub.data.role;
+          meta.schoolId = sub.data.schoolId;
           meta.busRooms = new Set(sub.data.busIds);
-          const relevantBuses = Array.from(liveBusState.values()).filter((b) =>
-            meta.role === 'parent' ? meta.busRooms.has(b.busId) : true
-          );
+          const relevantBuses = Array.from(liveBusState.values()).filter((b) => {
+            if (
+              meta.role !== 'super_admin' &&
+              meta.schoolId &&
+              b.schoolId &&
+              b.schoolId !== meta.schoolId
+            ) {
+              return false;
+            }
+            return meta.role === 'parent' ? meta.busRooms.has(b.busId) : true;
+          });
           try {
             ws.send(JSON.stringify({ type: 'snapshot', buses: relevantBuses }));
           } catch {
@@ -928,19 +951,28 @@ async function startServer() {
             serverReceivedAt: nowIso,
             updatedAt: gps.data.updatedAt || nowIso,
           };
-          liveBusState.set(state.busId, state);
-          broadcastToAuthorized(JSON.stringify({ type: 'gps:update', data: state }), state.busId);
+          liveBusState.set(`${state.schoolId || 'default'}::${state.busId}`, state);
+          broadcastToAuthorized(
+            JSON.stringify({ type: 'gps:update', data: state }),
+            state.busId,
+            state.schoolId
+          );
           return;
         }
 
         const evt = eventBroadcastSchema.safeParse(parsed);
         if (evt.success) {
+          const evtSchoolId =
+            typeof evt.data.payload?.schoolId === 'string'
+              ? evt.data.payload.schoolId
+              : meta.schoolId;
           broadcastToAuthorized(
             JSON.stringify({
               ...evt.data,
               timestamp: new Date().toISOString(),
             }),
-            evt.data.type === 'map:provider_changed' ? undefined : evt.data.busId
+            evt.data.type === 'map:provider_changed' ? undefined : evt.data.busId,
+            evt.data.type === 'map:provider_changed' ? undefined : evtSchoolId
           );
           return;
         }

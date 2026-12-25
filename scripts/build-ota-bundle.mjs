@@ -85,6 +85,7 @@ const manifest = {
   versionCode,
   bundleVersion: `${versionName}+${versionCode}`,
   minNativeVersion,
+  minNativeVersionName: VERSION_META.minNativeVersionName || versionName,
   bundleFileName,
   bundleUrl,
   apkDownloadUrl,

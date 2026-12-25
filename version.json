@@ -4,5 +4,6 @@
   "versionName": "1.0.0",
   "versionCodeBase": 10000,
   "minNativeVersion": 10000,
+  "minNativeVersionName": "1.0.0",
   "channel": "production"
 }

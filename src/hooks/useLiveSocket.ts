@@ -23,6 +23,7 @@ export interface SendGpsPayload extends Omit<LiveGpsPacket, 'updatedAt'> {
 interface UseLiveSocketOptions {
   demoMode?: boolean;
   demoSchoolId?: string;
+  schoolId?: string;
 }
 
 const PENDING_QUEUE_STORAGE_KEY = 'tmb_pending_demo_gps_v1';
@@ -62,7 +63,8 @@ export function useLiveSocket(
   enabled: boolean,
   options: UseLiveSocketOptions = {}
 ) {
-  const { demoMode = false, demoSchoolId = 'demo_sch_vda_01' } = options;
+  const { demoMode = false, demoSchoolId = 'demo_sch_vda_01', schoolId } = options;
+  const activeSchoolId = demoMode ? (schoolId || demoSchoolId) : schoolId;
 
   const wsRef = useRef<WebSocket | null>(null);
   const sseRef = useRef<EventSource | null>(null);
@@ -308,6 +310,7 @@ export function useLiveSocket(
         JSON.stringify({
           type: 'subscribe',
           role,
+          schoolId: activeSchoolId,
           busIds: busIdsKey ? busIdsKey.split(',') : [],
         })
       );
@@ -356,7 +359,7 @@ export function useLiveSocket(
     socket.onerror = () => {
       socket.close();
     };
-  }, [enabled, role, busIdsKey, mergePacket, mergeSnapshot, demoMode, flushQueue]);
+  }, [enabled, role, activeSchoolId, busIdsKey, mergePacket, mergeSnapshot, demoMode, flushQueue]);
 
   useEffect(() => {
     connectWs();
@@ -376,11 +379,12 @@ export function useLiveSocket(
         JSON.stringify({
           type: 'subscribe',
           role,
+          schoolId: activeSchoolId,
           busIds: busIdsKey ? busIdsKey.split(',') : [],
         })
       );
     }
-  }, [role, busIdsKey]);
+  }, [role, activeSchoolId, busIdsKey]);
 
   // 2. Demo Mode initial authoritative state fetch + SSE fallback stream
   useEffect(() => {

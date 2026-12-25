@@ -378,6 +378,13 @@ function AppInner() {
     {
       demoMode: DEMO_MODE,
       demoSchoolId: DEMO_SCHOOL_ID,
+      schoolId: DEMO_MODE
+        ? effectiveRole === 'super_admin'
+          ? undefined
+          : DEMO_SCHOOL_ID
+        : effectiveRole === 'super_admin'
+        ? undefined
+        : effectiveAuthUser?.schoolId,
     }
   );
 
