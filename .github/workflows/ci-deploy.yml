@@ -29,7 +29,7 @@ jobs:
       backend_changed: ${{ steps.filter.outputs.backend }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           fetch-depth: 2
 
@@ -60,17 +60,16 @@ jobs:
           NATIVE="false"
           BACKEND="false"
 
-          if echo "$CHANGED" | grep -qE '^(src/|public/|index\.html|vite\.config\.ts|tsconfig\.json|package\.json|version\.json)'; then
+          if echo "$CHANGED" | grep -qE '^(src/|public/|index\.html|vite\.config\.ts|tsconfig\.json|package\.json|package-lock\.json|version\.json|scripts/sync-version\.mjs|scripts/build-ota-bundle\.mjs|\.github/workflows/ci-deploy\.yml)'; then
             WEB="true"
           fi
-          if echo "$CHANGED" | grep -qE '^(server\.ts|server/|render\.yaml|package\.json)'; then
+          if echo "$CHANGED" | grep -qE '^(server\.ts|server/|render\.yaml|package\.json|package-lock\.json)'; then
             BACKEND="true"
           fi
           if echo "$CHANGED" | grep -qE '^(capacitor\.config\.ts|android/|scripts/configure-android\.mjs|package\.json|package-lock\.json|bun\.lock|version\.json|public/pwa-.*\.png|public/android-adaptive-.*\.png|public/trackmybus-logo.*\.svg|\.github/workflows/android-apk\.yml)'; then
             NATIVE="true"
           fi
 
-          # Ensure manual doc-only commits do not waste Free Actions minutes
           echo "web=$WEB" >> "$GITHUB_OUTPUT"
           echo "backend=$BACKEND" >> "$GITHUB_OUTPUT"
           echo "native=$NATIVE" >> "$GITHUB_OUTPUT"
@@ -90,18 +89,25 @@ jobs:
       VITE_APP_CHANNEL: production
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Setup Node.js 24
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: '24'
+          cache: 'npm'
 
-      - name: Install dependencies
+      - name: Verify runtime versions
+        run: |
+          node -v
+          npm -v
+
+      - name: Install dependencies (strict npm ci)
         run: |
           if [ -f package-lock.json ]; then
-            npm ci
+            npm ci --no-audit --no-fund
           else
+            echo "::warning::package-lock.json missing — falling back to npm install."
             npm install --no-audit --no-fund
           fi
 
@@ -128,14 +134,25 @@ jobs:
           OTA_VERSION_NAME: ${{ steps.ver.outputs.version_name }}
         run: node scripts/build-ota-bundle.mjs
 
-      - name: Upload OTA bundle to GitHub Actions Artifacts
-        uses: actions/upload-artifact@v4
+      - name: Upload Web dist artifact (14 days)
+        uses: actions/upload-artifact@v6
+        with:
+          name: trackmybus-web-dist-${{ steps.ver.outputs.version_name }}-${{ steps.ver.outputs.version_code }}
+          path: dist/
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload OTA bundle to GitHub Actions Artifacts (14 days)
+        uses: actions/upload-artifact@v6
         with:
           name: trackmybus-ota-${{ steps.ver.outputs.version_name }}-${{ steps.ver.outputs.version_code }}
           path: ota-out/
           retention-days: 14
+          if-no-files-found: error
 
       - name: Publish OTA bundle to GitHub Releases
+        id: ota_release
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.ver.outputs.ota_tag }}
@@ -149,40 +166,62 @@ jobs:
               --latest=false
           fi
 
-      - name: Check Cloudflare Pages secrets
+      - name: Warn if GitHub Release publish needs permission
+        if: steps.ota_release.outcome == 'failure'
+        run: |
+          echo "::warning::Could not publish OTA Release. Check Settings -> Actions -> General -> Workflow permissions = 'Read and write permissions'. OTA ZIP is still available in Actions Artifacts."
+
+      - name: Check Cloudflare Pages secrets & env vars
         id: cf_check
         env:
           HAS_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN != '' && 'true' || 'false' }}
           HAS_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID != '' && 'true' || 'false' }}
+          HAS_API_URL: ${{ secrets.VITE_API_BASE_URL != '' && 'true' || 'false' }}
+          HAS_WS_URL: ${{ secrets.VITE_WS_BASE_URL != '' && 'true' || 'false' }}
+          HAS_OTA_URL: ${{ secrets.VITE_OTA_MANIFEST_URL != '' && 'true' || 'false' }}
         run: |
+          MISSING=""
+          [ "$HAS_TOKEN" != "true" ] && MISSING="${MISSING} CLOUDFLARE_API_TOKEN"
+          [ "$HAS_ACCOUNT" != "true" ] && MISSING="${MISSING} CLOUDFLARE_ACCOUNT_ID"
+          [ "$HAS_API_URL" != "true" ] && MISSING="${MISSING} VITE_API_BASE_URL"
+          [ "$HAS_WS_URL" != "true" ] && MISSING="${MISSING} VITE_WS_BASE_URL"
+          [ "$HAS_OTA_URL" != "true" ] && MISSING="${MISSING} VITE_OTA_MANIFEST_URL"
+          echo "missing=${MISSING}" >> "$GITHUB_OUTPUT"
           if [ "$HAS_TOKEN" = "true" ] && [ "$HAS_ACCOUNT" = "true" ]; then
             echo "enabled=true" >> "$GITHUB_OUTPUT"
           else
             echo "enabled=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Cloudflare Pages secrets not set yet — skipping live deploy step."
+            echo "::notice::Cloudflare Pages secrets missing (CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID) — skipping live deploy step."
           fi
 
       - name: Deploy Live Website to Cloudflare Pages
         id: cf
         if: steps.cf_check.outputs.enabled == 'true'
-        uses: cloudflare/wrangler-action@v3
+        uses: cloudflare/wrangler-action@v4
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           command: pages deploy dist --project-name=${{ vars.CLOUDFLARE_PAGES_PROJECT || 'trackmybus' }} --branch=main
 
       - name: Deployment Summary
+        if: always()
         env:
           CF_ENABLED: ${{ steps.cf_check.outputs.enabled }}
           CF_PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT || 'trackmybus' }}
+          MISSING_SECRETS: ${{ steps.cf_check.outputs.missing }}
+          OTA_OUTCOME: ${{ steps.ota_release.outcome }}
         run: |
           echo "### TrackMyBus Web & OTA Pipeline" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Version: \`${{ steps.ver.outputs.version_name }}\` (Build \`${{ steps.ver.outputs.version_code }}\`)" >> "$GITHUB_STEP_SUMMARY"
-          echo "- OTA Release Tag: \`${{ steps.ver.outputs.ota_tag }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Job Status: \`${{ job.status }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Version: \`${{ steps.ver.outputs.version_name || 'n/a' }}\` (Build \`${{ steps.ver.outputs.version_code || 'n/a' }}\`)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- OTA Release Tag: \`${{ steps.ver.outputs.ota_tag || 'n/a' }}\` (outcome: \`${OTA_OUTCOME:-skipped}\`)" >> "$GITHUB_STEP_SUMMARY"
           if [ "$CF_ENABLED" = "true" ]; then
             echo "- Cloudflare Pages Deploy: Executed for project \`$CF_PROJECT\`" >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "- Cloudflare Pages Deploy: **SKIPPED** (add \`CLOUDFLARE_API_TOKEN\` and \`CLOUDFLARE_ACCOUNT_ID\` in GitHub Secrets to activate automatic live deploys)." >> "$GITHUB_STEP_SUMMARY"
+            echo "- Cloudflare Pages Deploy: **SKIPPED** (add \`CLOUDFLARE_API_TOKEN\` and \`CLOUDFLARE_ACCOUNT_ID\` in GitHub Secrets)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -n "$MISSING_SECRETS" ]; then
+            echo "- Missing Recommended Secrets:\`${MISSING_SECRETS}\`" >> "$GITHUB_STEP_SUMMARY"
           fi
 
   trigger-render-backend:
@@ -198,6 +237,10 @@ jobs:
           if [ -n "$HOOK_URL" ]; then
             HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$HOOK_URL")
             echo "Render deploy hook returned HTTP $HTTP_CODE"
+            if [ "$HTTP_CODE" -ge 400 ]; then
+              echo "::error::Render deploy hook returned HTTP $HTTP_CODE"
+              exit 1
+            fi
           else
             echo "RENDER_DEPLOY_HOOK_URL not configured — Render autoDeploy handles main branch pushes directly once connected."
           fi

@@ -78,9 +78,9 @@ if (fs.existsSync(GRADLE_PATH)) {
     const signingBlock = `
     // TRACKMYBUS_RELEASE_SIGNING (credentials strictly from GitHub Secrets env vars)
     signingConfigs {
-        release {
-            def ksPath = System.getenv("ANDROID_KEYSTORE_PATH")
-            if (ksPath && new File(ksPath).exists()) {
+        def ksPath = System.getenv("ANDROID_KEYSTORE_PATH")
+        if (ksPath && new File(ksPath).exists()) {
+            release {
                 storeFile file(ksPath)
                 storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")
                 keyAlias System.getenv("ANDROID_KEY_ALIAS")
