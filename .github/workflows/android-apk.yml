@@ -76,12 +76,11 @@ jobs:
 
       - name: Install npm dependencies (strict npm ci)
         run: |
-          if [ -f package-lock.json ]; then
-            npm ci --no-audit --no-fund
-          else
-            echo "::warning::package-lock.json missing — falling back to npm install."
-            npm install --no-audit --no-fund
+          if [ ! -f package-lock.json ]; then
+            echo "::error::package-lock.json is missing! Sync the generated package-lock.json from the repository root."
+            exit 1
           fi
+          npm ci --no-audit --no-fund
 
       - name: Compute & sync Version Name + Version Code
         id: ver
