@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="TrackMyBus Adaptive Maskable Icon">
+  <rect width="512" height="512" fill="#FFFFFF" />
+  <g transform="translate(256, 256) scale(0.74) translate(-256, -256)">
+    <defs>
+      <linearGradient id="tmbMPinGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#2563EB" />
+        <stop offset="55%" stop-color="#1D4ED8" />
+        <stop offset="100%" stop-color="#1E3A8A" />
+      </linearGradient>
+      <linearGradient id="tmbMBusGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+        <stop offset="0%" stop-color="#FDE047" />
+        <stop offset="55%" stop-color="#FACC15" />
+        <stop offset="100%" stop-color="#EAB308" />
+      </linearGradient>
+      <linearGradient id="tmbMWindshieldGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#3B82F6" />
+        <stop offset="100%" stop-color="#1E40AF" />
+      </linearGradient>
+    </defs>
+    <ellipse cx="256" cy="466" rx="74" ry="15" fill="#1E3A8A" fill-opacity="0.14" />
+    <path
+      d="M256 36C159.9 36 82 113.9 82 210c0 119.5 137.4 226.4 162.8 245.5a18.6 18.6 0 0 0 22.4 0C292.6 436.4 430 329.5 430 210 430 113.9 352.1 36 256 36Z"
+      fill="url(#tmbMPinGrad)"
+    />
+    <circle cx="256" cy="208" r="134" fill="#FACC15" />
+    <circle cx="256" cy="208" r="120" fill="#FFFFFF" />
+    <g transform="translate(256, 206)">
+      <rect x="-86" y="-22" width="16" height="30" rx="6" fill="#1E3A8A" />
+      <rect x="70" y="-22" width="16" height="30" rx="6" fill="#1E3A8A" />
+      <rect x="-74" y="-12" width="10" height="8" rx="2" fill="#1E3A8A" />
+      <rect x="64" y="-12" width="10" height="8" rx="2" fill="#1E3A8A" />
+      <rect x="-56" y="54" width="26" height="28" rx="7" fill="#0F172A" />
+      <rect x="30" y="54" width="26" height="28" rx="7" fill="#0F172A" />
+      <rect x="-66" y="-66" width="132" height="128" rx="26" fill="url(#tmbMBusGrad)" stroke="#1E3A8A" stroke-width="5" />
+      <rect x="-34" y="-56" width="68" height="12" rx="6" fill="#1E3A8A" />
+      <rect x="-52" y="-36" width="104" height="50" rx="10" fill="url(#tmbMWindshieldGrad)" />
+      <rect x="-2.5" y="-36" width="5" height="50" fill="#FACC15" />
+      <path d="M-44 -28 L-24 -28 L-38 6 L-44 6 Z" fill="#FFFFFF" fill-opacity="0.22" />
+      <path d="M12 -28 L34 -28 L18 6 L10 6 Z" fill="#FFFFFF" fill-opacity="0.18" />
+      <rect x="-62" y="21" width="124" height="8" fill="#1E3A8A" />
+      <circle cx="-40" cy="43" r="10" fill="#FFFFFF" stroke="#1E3A8A" stroke-width="3.5" />
+      <circle cx="40" cy="43" r="10" fill="#FFFFFF" stroke="#1E3A8A" stroke-width="3.5" />
+      <rect x="-18" y="36" width="36" height="4.5" rx="2.25" fill="#1E3A8A" />
+      <rect x="-18" y="45" width="36" height="4.5" rx="2.25" fill="#1E3A8A" />
+    </g>
+  </g>
+</svg>

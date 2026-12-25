@@ -1,0 +1,119 @@
+@import "tailwindcss";
+@import "leaflet/dist/leaflet.css";
+
+@theme {
+  --font-display: "Plus Jakarta Sans", system-ui, sans-serif;
+  --font-sans: "Public Sans", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.leaflet-container {
+  font-family: var(--font-sans);
+  z-index: 1;
+}
+.leaflet-control-attribution {
+  font-size: 10px;
+}
+
+/* Custom crisp bus marker styling */
+.trackmybus-yellow-bus-marker,
+.saferide-bus-marker {
+  background: transparent;
+  border: none;
+}
+
+.saferide-stop-marker {
+  background: transparent;
+  border: none;
+}
+
+/* TrackMyBus Splash Screen animations */
+@keyframes tmbLogoEnter {
+  0% {
+    opacity: 0;
+    transform: translateY(14px) scale(0.86);
+  }
+  60% {
+    opacity: 1;
+    transform: translateY(-4px) scale(1.03);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes tmbWordmarkEnter {
+  0% {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes tmbPinPulse {
+  0% {
+    transform: scale(0.88);
+    opacity: 0.65;
+  }
+  70% {
+    transform: scale(1.32);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.32);
+    opacity: 0;
+  }
+}
+
+@keyframes tmbProgressIndeterminate {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
+.tmb-splash-logo {
+  animation: tmbLogoEnter 0.62s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.tmb-splash-wordmark {
+  animation: tmbWordmarkEnter 0.52s cubic-bezier(0.22, 1, 0.36, 1) 0.16s both;
+}
+
+.tmb-splash-pulse {
+  animation: tmbPinPulse 1.9s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.tmb-splash-progress {
+  animation: tmbProgressIndeterminate 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+

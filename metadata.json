@@ -1,0 +1,6 @@
+{
+  "name": "SafeRide India",
+  "description": "School Bus Tracking & Student Safety Management System for Indian schools with live OpenStreetMap tracking, QR code attendance, role-based access for Admin, Driver, Conductor, School Staff, and Parents, and real-time safety alerts.",
+  "requestFramePermissions": ["camera", "geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>TrackMyBus — Live School Bus Tracking</title>
+    <meta name="description" content="TrackMyBus: Live School Bus Tracking & Student Safety Management System with GPS tracking, QR attendance verification, emergency alerts, and strict parent privacy." />
+    <meta property="og:title" content="TrackMyBus — Live School Bus Tracking" />
+    <meta property="og:description" content="Live GPS school bus tracking, 4-stage QR attendance verification, emergency alerts, and strict parent privacy isolation." />
+    <meta property="og:type" content="website" />
+    <meta property="og:image" content="/pwa-512x512.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+
+    <!-- Android / Web Branding & Native Splash Theme -->
+    <meta name="theme-color" content="#1D4ED8" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="TrackMyBus" />
+    <link rel="manifest" href="/manifest.json" />
+    <link rel="icon" type="image/svg+xml" href="/trackmybus-logo.svg" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&family=Public+Sans:wght@400;500;600&display=swap" rel="stylesheet" />
+
+    <style>
+      /* Zero-flash pre-mount splash matching Android native splash screen best practices */
+      html, body {
+        margin: 0;
+        background: #FFFFFF;
+      }
+      #tmb-pre-splash {
+        position: fixed;
+        inset: 0;
+        z-index: 9999;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        background: #FFFFFF;
+        font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+      }
+      #tmb-pre-splash img {
+        width: 108px;
+        height: 108px;
+        object-fit: contain;
+      }
+      #tmb-pre-splash h1 {
+        margin: 18px 0 6px;
+        font-size: 32px;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+        color: #1E3A8A;
+      }
+      #tmb-pre-splash h1 span {
+        color: #1D4ED8;
+      }
+      #tmb-pre-splash p {
+        margin: 0;
+        font-size: 14px;
+        font-weight: 500;
+        color: #475569;
+      }
+    </style>
+  </head>
+  <body class="bg-slate-50 text-slate-900 antialiased">
+    <div id="root">
+      <div id="tmb-pre-splash" aria-label="TrackMyBus — Live School Bus Tracking">
+        <img src="/trackmybus-logo.svg" alt="TrackMyBus Logo" />
+        <h1>Track<span>My</span>Bus</h1>
+        <p>Live School Bus Tracking</p>
+      </div>
+    </div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

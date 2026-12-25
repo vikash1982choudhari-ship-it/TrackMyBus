@@ -1,0 +1,549 @@
+{
+  "entities": {
+    "School": {
+      "title": "School",
+      "description": "Registered Indian school tenant with campus coordinates and map settings.",
+      "type": "object",
+      "properties": {
+        "schoolId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "code": { "type": "string", "minLength": 2, "maxLength": 32 },
+        "address": { "type": "string", "maxLength": 260 },
+        "city": { "type": "string", "maxLength": 80 },
+        "state": { "type": "string", "maxLength": 80 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "email": { "type": "string", "maxLength": 120 },
+        "logoUrl": { "type": "string", "maxLength": 300 },
+        "principalName": { "type": "string", "maxLength": 120 },
+        "principalEmail": { "type": "string", "maxLength": 120 },
+        "principalUserId": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "enum": ["active", "inactive", "suspended"] },
+        "campusLat": { "type": "number" },
+        "campusLng": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["schoolId", "name", "code", "city", "state", "campusLat", "campusLng", "createdAt"]
+    },
+    "SuperAdmin": {
+      "title": "SuperAdmin",
+      "description": "Platform owner with cross-school administrative authority.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 40 },
+        "email": { "type": "string", "maxLength": 120 },
+        "fullName": { "type": "string", "maxLength": 120 },
+        "status": { "type": "string", "enum": ["active", "suspended"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "fullName", "createdAt"]
+    },
+    "Principal": {
+      "title": "Principal",
+      "description": "School Principal strictly isolated to a single school tenant.",
+      "type": "object",
+      "properties": {
+        "schoolId": { "type": "string", "maxLength": 64 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 40 },
+        "fullName": { "type": "string", "maxLength": 120 },
+        "email": { "type": "string", "maxLength": 120 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "enum": ["active", "inactive", "suspended"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["schoolId", "fullName", "email", "status", "createdAt"]
+    },
+    "SchoolUser": {
+      "title": "SchoolUser",
+      "description": "School-scoped user membership record linking User IDs to a single school tenant.",
+      "type": "object",
+      "properties": {
+        "schoolId": { "type": "string", "maxLength": 64 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 40 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "role": { "type": "string", "enum": ["principal", "admin", "driver", "conductor", "school_staff", "parent"] },
+        "status": { "type": "string", "enum": ["active", "suspended"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["schoolId", "userId", "displayName", "role", "status", "createdAt"]
+    },
+    "SchoolSetting": {
+      "title": "SchoolSetting",
+      "description": "Per-school operational and optional map override settings.",
+      "type": "object",
+      "properties": {
+        "schoolId": { "type": "string", "maxLength": 64 },
+        "gpsIntervalSec": { "type": "number" },
+        "staleThresholdSec": { "type": "number" },
+        "allowConductorOfflineSync": { "type": "boolean" },
+        "showConductorContactToParents": { "type": "boolean" },
+        "mapProviderOverride": { "type": "string", "enum": ["inherit", "osm", "google"] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["schoolId", "gpsIntervalSec", "staleThresholdSec", "updatedAt"]
+    },
+    "SchoolSubscription": {
+      "title": "SchoolSubscription",
+      "description": "Platform subscription plan and capacity quota managed exclusively by Super Admin.",
+      "type": "object",
+      "properties": {
+        "schoolId": { "type": "string", "maxLength": 64 },
+        "plan": { "type": "string", "enum": ["starter", "standard", "enterprise"] },
+        "status": { "type": "string", "enum": ["active", "trial", "past_due", "cancelled"] },
+        "maxBuses": { "type": "number" },
+        "maxStudents": { "type": "number" },
+        "monthlyFeeInr": { "type": "number" },
+        "renewalDate": { "type": "string", "maxLength": 32 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["schoolId", "plan", "status", "maxBuses", "maxStudents", "updatedAt"]
+    },
+    "Admin": {
+      "title": "Admin",
+      "description": "Verified administrator account granting RBAC access.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 120 },
+        "fullName": { "type": "string", "maxLength": 120 },
+        "schoolId": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "fullName", "schoolId", "createdAt"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Role mapping for authenticated accounts without exposing PII.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "role": { "type": "string", "enum": ["super_admin", "principal", "admin", "driver", "conductor", "school_staff", "parent"] },
+        "schoolId": { "type": "string", "maxLength": 64 },
+        "linkedEntityId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "role", "schoolId", "createdAt"]
+    },
+    "Parent": {
+      "title": "Parent",
+      "description": "Parent/guardian record isolated strictly to owner and admin.",
+      "type": "object",
+      "properties": {
+        "schoolId": { "type": "string", "maxLength": 64 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "phone": { "type": "string", "minLength": 8, "maxLength": 24 },
+        "email": { "type": "string", "maxLength": 120 },
+        "address": { "type": "string", "maxLength": 240 },
+        "preferredLanguage": { "type": "string", "maxLength": 20 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["schoolId", "fullName", "phone", "createdAt"]
+    },
+    "Student": {
+      "title": "Student",
+      "description": "Student profile linked to parent, bus, route, pickup/drop stops, and opaque QR token.",
+      "type": "object",
+      "properties": {
+        "schoolId": { "type": "string", "maxLength": 64 },
+        "admissionNo": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "grade": { "type": "string", "maxLength": 20 },
+        "section": { "type": "string", "maxLength": 16 },
+        "rollNo": { "type": "string", "maxLength": 20 },
+        "bloodGroup": { "type": "string", "maxLength": 10 },
+        "parentId": { "type": "string", "maxLength": 128 },
+        "parentName": { "type": "string", "maxLength": 120 },
+        "parentPhone": { "type": "string", "maxLength": 24 },
+        "parentUids": { "type": "array", "description": "Bounded up to 4 verified Firebase UIDs allowed to view this student." },
+        "busId": { "type": "string", "maxLength": 128 },
+        "routeId": { "type": "string", "maxLength": 128 },
+        "pickupStopId": { "type": "string", "maxLength": 128 },
+        "dropStopId": { "type": "string", "maxLength": 128 },
+        "qrTokenId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["active", "inactive", "on_leave"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["schoolId", "admissionNo", "fullName", "grade", "section", "parentId", "busId", "routeId", "pickupStopId", "dropStopId", "status", "createdAt"]
+    },
+    "Driver": {
+      "title": "Driver",
+      "description": "Authorized school bus driver.",
+      "type": "object",
+      "properties": {
+        "schoolId": { "type": "string", "maxLength": 64 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "phone": { "type": "string", "minLength": 8, "maxLength": 24 },
+        "licenseNo": { "type": "string", "minLength": 4, "maxLength": 40 },
+        "licenseExpiry": { "type": "string", "maxLength": 20 },
+        "assignedBusId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["active", "off_duty", "suspended"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["schoolId", "fullName", "phone", "licenseNo", "status", "createdAt"]
+    },
+    "Conductor": {
+      "title": "Conductor",
+      "description": "Bus attendant/conductor authorized to scan student QR codes.",
+      "type": "object",
+      "properties": {
+        "schoolId": { "type": "string", "maxLength": 64 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "phone": { "type": "string", "minLength": 8, "maxLength": 24 },
+        "badgeNo": { "type": "string", "maxLength": 40 },
+        "assignedBusId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["active", "off_duty", "suspended"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["schoolId", "fullName", "phone", "status", "createdAt"]
+    },
+    "SchoolStaff": {
+      "title": "SchoolStaff",
+      "description": "Authorized campus gate staff verifying school arrival QR scans.",
+      "type": "object",
+      "properties": {
+        "schoolId": { "type": "string", "maxLength": 64 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "fullName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "phone": { "type": "string", "maxLength": 24 },
+        "designation": { "type": "string", "maxLength": 80 },
+        "gateName": { "type": "string", "maxLength": 80 },
+        "status": { "type": "string", "enum": ["active", "inactive"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["schoolId", "fullName", "designation", "gateName", "status", "createdAt"]
+    },
+    "Bus": {
+      "title": "Bus",
+      "description": "School bus vehicle with live GPS snapshot and current assignment.",
+      "type": "object",
+      "properties": {
+        "schoolId": { "type": "string", "maxLength": 64 },
+        "busNumber": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "registrationNo": { "type": "string", "minLength": 4, "maxLength": 32 },
+        "capacity": { "type": "number" },
+        "model": { "type": "string", "maxLength": 80 },
+        "routeId": { "type": "string", "maxLength": 128 },
+        "driverId": { "type": "string", "maxLength": 128 },
+        "conductorId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["active", "in_trip", "maintenance", "idle"] },
+        "lastLat": { "type": "number" },
+        "lastLng": { "type": "number" },
+        "lastSpeedKmh": { "type": "number" },
+        "lastHeading": { "type": "number" },
+        "lastGpsAt": { "type": "string", "format": "date-time" },
+        "activeTripId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["schoolId", "busNumber", "registrationNo", "capacity", "status", "createdAt"]
+    },
+    "Stop": {
+      "title": "Stop",
+      "description": "Pickup and drop stop coordinates and scheduled times.",
+      "type": "object",
+      "properties": {
+        "schoolId": { "type": "string", "maxLength": 64 },
+        "code": { "type": "string", "maxLength": 24 },
+        "name": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "landmark": { "type": "string", "maxLength": 160 },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "scheduledMorningTime": { "type": "string", "maxLength": 16 },
+        "scheduledAfternoonTime": { "type": "string", "maxLength": 16 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["schoolId", "code", "name", "lat", "lng", "createdAt"]
+    },
+    "Route": {
+      "title": "Route",
+      "description": "Bus route linking ordered stop IDs.",
+      "type": "object",
+      "properties": {
+        "schoolId": { "type": "string", "maxLength": 64 },
+        "code": { "type": "string", "maxLength": 24 },
+        "name": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "shift": { "type": "string", "enum": ["morning", "afternoon", "both"] },
+        "distanceKm": { "type": "number" },
+        "estimatedMinutes": { "type": "number" },
+        "stopIds": { "type": "array", "description": "Ordered list of up to 30 stop IDs." },
+        "status": { "type": "string", "enum": ["active", "inactive"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["schoolId", "code", "name", "shift", "stopIds", "status", "createdAt"]
+    },
+    "QrToken": {
+      "title": "QrToken",
+      "description": "Opaque QR security token containing zero personal student information.",
+      "type": "object",
+      "properties": {
+        "schoolId": { "type": "string", "maxLength": 64 },
+        "tokenCode": { "type": "string", "minLength": 12, "maxLength": 80 },
+        "studentId": { "type": "string", "maxLength": 128 },
+        "busId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["active", "revoked"] },
+        "issuedByUid": { "type": "string", "maxLength": 128 },
+        "revokeReason": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["schoolId", "tokenCode", "studentId", "busId", "status", "issuedByUid", "createdAt"]
+    },
+    "Trip": {
+      "title": "Trip",
+      "description": "Scheduled or live bus trip preventing overlapping runs on the same bus.",
+      "type": "object",
+      "properties": {
+        "schoolId": { "type": "string", "maxLength": 64 },
+        "busId": { "type": "string", "maxLength": 128 },
+        "routeId": { "type": "string", "maxLength": 128 },
+        "driverId": { "type": "string", "maxLength": 128 },
+        "conductorId": { "type": "string", "maxLength": 128 },
+        "shift": { "type": "string", "enum": ["morning", "afternoon"] },
+        "tripDate": { "type": "string", "maxLength": 16 },
+        "scheduledStart": { "type": "string", "maxLength": 16 },
+        "scheduledEnd": { "type": "string", "maxLength": 16 },
+        "status": { "type": "string", "enum": ["scheduled", "in_progress", "delayed", "breakdown", "completed"] },
+        "currentLat": { "type": "number" },
+        "currentLng": { "type": "number" },
+        "lastSpeedKmh": { "type": "number" },
+        "lastHeading": { "type": "number" },
+        "currentStopIndex": { "type": "number" },
+        "notifiedKeys": { "type": "array", "description": "Up to 80 deduplication keys for proximity notifications." },
+        "delayMinutes": { "type": "number" },
+        "delayReason": { "type": "string", "maxLength": 200 },
+        "lastGpsAt": { "type": "string", "format": "date-time" },
+        "startedAt": { "type": "string", "format": "date-time" },
+        "endedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["schoolId", "busId", "routeId", "driverId", "conductorId", "shift", "tripDate", "status", "createdAt"]
+    },
+    "GpsLocation": {
+      "title": "GpsLocation",
+      "description": "Historical GPS telemetry breadcrumbs recorded during active trips.",
+      "type": "object",
+      "properties": {
+        "schoolId": { "type": "string", "maxLength": 64 },
+        "tripId": { "type": "string", "maxLength": 128 },
+        "busId": { "type": "string", "maxLength": 128 },
+        "driverUid": { "type": "string", "maxLength": 128 },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "speedKmh": { "type": "number" },
+        "heading": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["schoolId", "tripId", "busId", "driverUid", "lat", "lng", "createdAt"]
+    },
+    "AttendanceEvent": {
+      "title": "AttendanceEvent",
+      "description": "Immutable 4-stage QR scan record linked to student, trip, bus, stop, and staff.",
+      "type": "object",
+      "properties": {
+        "schoolId": { "type": "string", "maxLength": 64 },
+        "tripId": { "type": "string", "maxLength": 128 },
+        "studentId": { "type": "string", "maxLength": 128 },
+        "studentName": { "type": "string", "maxLength": 120 },
+        "busId": { "type": "string", "maxLength": 128 },
+        "stopId": { "type": "string", "maxLength": 128 },
+        "expectedStopId": { "type": "string", "maxLength": 128 },
+        "parentUids": { "type": "array", "description": "Bounded up to 4 parent UIDs for isolated parent reads." },
+        "stage": { "type": "string", "enum": ["morning_boarding", "school_arrival", "afternoon_boarding", "student_drop"] },
+        "status": { "type": "string", "enum": ["confirmed", "warning_wrong_stop", "missing", "corrected"] },
+        "scanSource": { "type": "string", "enum": ["qr_camera", "manual_token", "offline_sync", "admin_correction"] },
+        "qrTokenId": { "type": "string", "maxLength": 128 },
+        "scannedByUid": { "type": "string", "maxLength": 128 },
+        "scannedByRole": { "type": "string", "maxLength": 32 },
+        "scannedByName": { "type": "string", "maxLength": 120 },
+        "note": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["schoolId", "tripId", "studentId", "busId", "stopId", "stage", "status", "scanSource", "scannedByUid", "scannedByRole", "createdAt"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "Scoped safety and proximity notification dispatched to parents and/or staff.",
+      "type": "object",
+      "properties": {
+        "schoolId": { "type": "string", "maxLength": 64 },
+        "type": { "type": "string", "enum": ["approaching_2km", "approaching_1km", "approaching_500m", "arrived_stop", "morning_boarding", "school_arrival", "afternoon_boarding", "student_drop", "bus_changed", "delay", "breakdown", "emergency_sos", "missing_student", "qr_issue", "admin_broadcast"] },
+        "title": { "type": "string", "maxLength": 140 },
+        "message": { "type": "string", "maxLength": 400 },
+        "parentUids": { "type": "array", "description": "Bounded up to 4 targeted parent UIDs." },
+        "audience": { "type": "string", "enum": ["parent", "all_parents", "staff", "admin"] },
+        "studentId": { "type": "string", "maxLength": 128 },
+        "busId": { "type": "string", "maxLength": 128 },
+        "tripId": { "type": "string", "maxLength": 128 },
+        "readByUids": { "type": "array", "description": "Up to 20 UIDs." },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["schoolId", "type", "title", "message", "audience", "createdAt"]
+    },
+    "EmergencyAlert": {
+      "title": "EmergencyAlert",
+      "description": "SOS, breakdown, delay, missing student, or QR issue escalation record.",
+      "type": "object",
+      "properties": {
+        "schoolId": { "type": "string", "maxLength": 64 },
+        "type": { "type": "string", "enum": ["sos", "breakdown", "delay", "missing_student", "qr_issue"] },
+        "severity": { "type": "string", "enum": ["critical", "high", "medium"] },
+        "busId": { "type": "string", "maxLength": 128 },
+        "tripId": { "type": "string", "maxLength": 128 },
+        "studentId": { "type": "string", "maxLength": 128 },
+        "reportedByUid": { "type": "string", "maxLength": 128 },
+        "reportedByName": { "type": "string", "maxLength": 120 },
+        "reportedByRole": { "type": "string", "maxLength": 32 },
+        "message": { "type": "string", "maxLength": 360 },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "status": { "type": "string", "enum": ["open", "acknowledged", "resolved"] },
+        "resolutionNote": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["schoolId", "type", "severity", "reportedByUid", "reportedByRole", "message", "status", "createdAt"]
+    },
+    "StudentAssignment": {
+      "title": "StudentAssignment",
+      "description": "Historical record of student bus/stop assignment changes.",
+      "type": "object",
+      "properties": {
+        "schoolId": { "type": "string", "maxLength": 64 },
+        "studentId": { "type": "string", "maxLength": 128 },
+        "studentName": { "type": "string", "maxLength": 120 },
+        "previousBusId": { "type": "string", "maxLength": 128 },
+        "newBusId": { "type": "string", "maxLength": 128 },
+        "previousRouteId": { "type": "string", "maxLength": 128 },
+        "newRouteId": { "type": "string", "maxLength": 128 },
+        "previousPickupStopId": { "type": "string", "maxLength": 128 },
+        "newPickupStopId": { "type": "string", "maxLength": 128 },
+        "previousDropStopId": { "type": "string", "maxLength": 128 },
+        "newDropStopId": { "type": "string", "maxLength": 128 },
+        "effectiveMode": { "type": "string", "enum": ["immediate", "next_trip"] },
+        "reason": { "type": "string", "maxLength": 240 },
+        "changedByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["schoolId", "studentId", "newBusId", "newRouteId", "effectiveMode", "changedByUid", "createdAt"]
+    },
+    "BusAssignment": {
+      "title": "BusAssignment",
+      "description": "Scheduled bus-driver-conductor-route shift assignment.",
+      "type": "object",
+      "properties": {
+        "schoolId": { "type": "string", "maxLength": 64 },
+        "busId": { "type": "string", "maxLength": 128 },
+        "routeId": { "type": "string", "maxLength": 128 },
+        "driverId": { "type": "string", "maxLength": 128 },
+        "conductorId": { "type": "string", "maxLength": 128 },
+        "shift": { "type": "string", "enum": ["morning", "afternoon"] },
+        "startTime": { "type": "string", "maxLength": 16 },
+        "endTime": { "type": "string", "maxLength": 16 },
+        "status": { "type": "string", "enum": ["active", "inactive"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["schoolId", "busId", "routeId", "driverId", "conductorId", "shift", "status", "createdAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable administrative and security action log.",
+      "type": "object",
+      "properties": {
+        "schoolId": { "type": "string", "maxLength": 64 },
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "actorEmail": { "type": "string", "maxLength": 120 },
+        "actorRole": { "type": "string", "maxLength": 32 },
+        "action": { "type": "string", "maxLength": 80 },
+        "entityType": { "type": "string", "maxLength": 40 },
+        "entityId": { "type": "string", "maxLength": 128 },
+        "summary": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["schoolId", "actorUid", "actorRole", "action", "entityType", "entityId", "summary", "createdAt"]
+    },
+    "AppSetting": {
+      "title": "AppSetting",
+      "description": "Configurable multi-provider map settings (OpenStreetMap default, Google Maps ready), routing provider, and usage/billing limits.",
+      "type": "object",
+      "properties": {
+        "activeProvider": { "type": "string", "enum": ["osm", "google"] },
+        "defaultProvider": { "type": "string", "enum": ["osm", "google"] },
+        "routingProvider": { "type": "string", "enum": ["osrm", "google", "direct"] },
+        "osmTileUrl": { "type": "string", "maxLength": 240 },
+        "osmAttribution": { "type": "string", "maxLength": 180 },
+        "osrmBaseUrl": { "type": "string", "maxLength": 240 },
+        "selfHostedTileMode": { "type": "boolean" },
+        "selfHostedOsrmMode": { "type": "boolean" },
+        "autoFallbackToOsm": { "type": "boolean" },
+        "googleDailyLimit": { "type": "number" },
+        "googleMonthlyLimit": { "type": "number" },
+        "googleAlertThresholdPct": { "type": "number" },
+        "gpsIntervalSec": { "type": "number" },
+        "staleThresholdSec": { "type": "number" },
+        "updatedByUid": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["osmTileUrl", "osrmBaseUrl", "gpsIntervalSec", "staleThresholdSec", "updatedAt"]
+    },
+    "MetaSentinel": {
+      "title": "MetaSentinel",
+      "description": "One-time initialization marker preventing duplicate seeding.",
+      "type": "object",
+      "properties": {
+        "seeded": { "type": "boolean" },
+        "seededByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["seeded", "seededByUid", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/schools/{schoolId}": { "schema": { "$ref": "#/entities/School" }, "description": "Registered multi-tenant school records" },
+    "/super_admins/{uid}": { "schema": { "$ref": "#/entities/SuperAdmin" }, "description": "Platform owner registry" },
+    "/principals/{principalId}": { "schema": { "$ref": "#/entities/Principal" }, "description": "School principals isolated by schoolId" },
+    "/school_users/{uid}": { "schema": { "$ref": "#/entities/SchoolUser" }, "description": "Multi-tenant school user memberships" },
+    "/school_settings/{schoolId}": { "schema": { "$ref": "#/entities/SchoolSetting" }, "description": "Tenant operational settings" },
+    "/school_subscriptions/{schoolId}": { "schema": { "$ref": "#/entities/SchoolSubscription" }, "description": "School subscription plans (Super Admin only)" },
+    "/admins/{uid}": { "schema": { "$ref": "#/entities/Admin" }, "description": "Verified admins registry" },
+    "/users/{uid}": { "schema": { "$ref": "#/entities/UserProfile" }, "description": "Authenticated user role mappings" },
+    "/parents/{parentId}": { "schema": { "$ref": "#/entities/Parent" }, "description": "Parent accounts" },
+    "/students/{studentId}": { "schema": { "$ref": "#/entities/Student" }, "description": "Student roster isolated by parentUids" },
+    "/drivers/{driverId}": { "schema": { "$ref": "#/entities/Driver" }, "description": "Bus drivers" },
+    "/conductors/{conductorId}": { "schema": { "$ref": "#/entities/Conductor" }, "description": "Bus conductors" },
+    "/school_staff/{staffId}": { "schema": { "$ref": "#/entities/SchoolStaff" }, "description": "Campus gate verification staff" },
+    "/buses/{busId}": { "schema": { "$ref": "#/entities/Bus" }, "description": "School bus fleet and latest GPS" },
+    "/stops/{stopId}": { "schema": { "$ref": "#/entities/Stop" }, "description": "Pickup/drop stop coordinates" },
+    "/routes/{routeId}": { "schema": { "$ref": "#/entities/Route" }, "description": "Ordered bus routes" },
+    "/qr_tokens/{tokenId}": { "schema": { "$ref": "#/entities/QrToken" }, "description": "Opaque student QR tokens" },
+    "/trips/{tripId}": { "schema": { "$ref": "#/entities/Trip" }, "description": "Scheduled and active trips" },
+    "/gps_locations/{locationId}": { "schema": { "$ref": "#/entities/GpsLocation" }, "description": "Trip GPS breadcrumbs" },
+    "/attendance_events/{eventId}": { "schema": { "$ref": "#/entities/AttendanceEvent" }, "description": "4-stage QR attendance records" },
+    "/notifications/{notificationId}": { "schema": { "$ref": "#/entities/Notification" }, "description": "Scoped parent/staff notifications" },
+    "/emergency_alerts/{alertId}": { "schema": { "$ref": "#/entities/EmergencyAlert" }, "description": "SOS, breakdown, delay, missing student alerts" },
+    "/student_assignments/{assignmentId}": { "schema": { "$ref": "#/entities/StudentAssignment" }, "description": "Student bus reassignment history" },
+    "/bus_assignments/{assignmentId}": { "schema": { "$ref": "#/entities/BusAssignment" }, "description": "Bus-crew-route schedule" },
+    "/audit_logs/{logId}": { "schema": { "$ref": "#/entities/AuditLog" }, "description": "Immutable audit trail" },
+    "/settings/{settingId}": { "schema": { "$ref": "#/entities/AppSetting" }, "description": "Map provider and GPS config" },
+    "/meta/{docId}": { "schema": { "$ref": "#/entities/MetaSentinel" }, "description": "One-time setup sentinel" }
+  }
+}
