@@ -387,7 +387,7 @@ export interface MapConnectionTestResponse {
   testedAt: string;
 }
 
-export type GpsSourceType = 'device_gps' | 'simulated';
+export type GpsSourceType = 'device_gps';
 export type DriverGpsState =
   | 'idle'
   | 'requesting'

@@ -44,7 +44,6 @@ interface ConductorPortalProps {
   attendance: AttendanceEvent[];
   livePackets?: Record<string, LiveGpsPacket>;
   settings?: AppSetting | null;
-  demoMode?: boolean;
   verifyAndRecordQrScan: (params: {
     tokenCode: string;
     stage: AttendanceStage;
@@ -73,7 +72,6 @@ export function ConductorPortal({
   attendance,
   livePackets = {},
   settings = null,
-  demoMode = false,
   verifyAndRecordQrScan,
   createAlert,
   broadcastEvent,
@@ -243,55 +241,13 @@ export function ConductorPortal({
     return (
       <div className="bg-white border border-slate-200 rounded-xl p-10 text-center">
         <h2 className="font-display text-lg font-semibold text-slate-900">No active trip available</h2>
-        <p className="text-sm text-slate-600 mt-1">Create a scheduled trip or load sample school data to begin QR attendance.</p>
+        <p className="text-sm text-slate-600 mt-1">Create a scheduled trip from the Admin dashboard to begin real QR attendance scanning.</p>
       </div>
     );
   }
 
   return (
     <div className="space-y-6">
-      {demoMode && (
-        <div className="bg-amber-50 border border-amber-200 text-amber-900 text-xs rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <span className="font-bold">DEMO ATTENDANCE · TEST DATA</span>
-            <span className="ml-2 text-amber-800">Try scanning valid, revoked, or wrong-bus demo QR passes below:</span>
-          </div>
-          <div className="flex flex-wrap gap-1.5">
-            {qrTokens.find((t) => t.status === 'active' && t.busId === activeTrip.busId) && (
-              <button
-                type="button"
-                onClick={() => {
-                  const tok = qrTokens.find((t) => t.status === 'active' && t.busId === activeTrip.busId);
-                  if (tok) void handleScan(tok.tokenCode, 'manual_token');
-                }}
-                className="px-2.5 py-1 rounded-md bg-emerald-700 text-white font-semibold hover:bg-emerald-800 cursor-pointer"
-              >
-                Test Valid QR
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => void handleScan('DEMO-QR-REVOKED', 'manual_token')}
-              className="px-2.5 py-1 rounded-md bg-red-600 text-white font-semibold hover:bg-red-700 cursor-pointer"
-            >
-              Test Revoked QR
-            </button>
-            {qrTokens.find((t) => t.status === 'active' && t.busId !== activeTrip.busId) && (
-              <button
-                type="button"
-                onClick={() => {
-                  const wrong = qrTokens.find((t) => t.status === 'active' && t.busId !== activeTrip.busId);
-                  if (wrong) void handleScan(wrong.tokenCode, 'manual_token');
-                }}
-                className="px-2.5 py-1 rounded-md bg-amber-600 text-white font-semibold hover:bg-amber-700 cursor-pointer"
-              >
-                Test Wrong Bus
-              </button>
-            )}
-          </div>
-        </div>
-      )}
-
       {/* Header & Controls */}
       <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">

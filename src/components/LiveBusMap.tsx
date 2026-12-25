@@ -405,20 +405,18 @@ export function LiveBusMap({
       userPinMarkerRef.current = null;
     }
 
-    // Smart camera centering:
-    // If real mobile GPS arrives for selected bus far from default South Delhi demo stops,
-    // zoom straight into the real mobile GPS area automatically!
+    // Smart camera centering when real mobile GPS arrives for the selected bus:
     const selBus = selectedBusId ? buses.find((b) => b.id === selectedBusId) : buses[0];
     const selLive = selBus ? livePackets[selBus.id] : undefined;
     if (selBus && selLive && selLive.gpsSource === 'device_gps') {
       const firstStop = stops[0];
-      const farFromDemoRoute =
+      const farFromRoute =
         !firstStop || distanceMeters(selLive.lat, selLive.lng, firstStop.lat, firstStop.lng) > 50_000;
       const focusKey = `${selBus.id}_real_${selLive.tripId}`;
       if (centeredRealGpsForRef.current !== focusKey) {
         centeredRealGpsForRef.current = focusKey;
         fittedRef.current = true;
-        if (userPin && farFromDemoRoute) {
+        if (userPin && farFromRoute) {
           map.fitBounds(
             L.latLngBounds([
               [selLive.lat, selLive.lng],
@@ -497,11 +495,7 @@ export function LiveBusMap({
   const activeSelBus = selectedBusId ? buses.find((b) => b.id === selectedBusId) : buses[0];
   const activeSelLive = activeSelBus ? livePackets[activeSelBus.id] : undefined;
   const activeSourceTag =
-    activeSelLive?.gpsSource === 'device_gps'
-      ? 'Real Mobile GPS'
-      : activeSelLive?.gpsSource === 'simulated'
-      ? 'Simulated · TEST DATA'
-      : 'Waiting for Live GPS';
+    activeSelLive?.gpsSource === 'device_gps' ? 'Real Mobile GPS' : 'Waiting for Live GPS';
 
   return (
     <div className="relative bg-white border border-slate-200 rounded-xl overflow-hidden">
@@ -561,11 +555,7 @@ export function LiveBusMap({
           <span aria-hidden="true">·</span>
           <span
             className={`font-semibold ${
-              activeSelLive?.gpsSource === 'device_gps'
-                ? 'text-emerald-700'
-                : activeSelLive?.gpsSource === 'simulated'
-                ? 'text-amber-700'
-                : 'text-slate-500'
+              activeSelLive?.gpsSource === 'device_gps' ? 'text-emerald-700' : 'text-slate-500'
             }`}
           >
             {activeSourceTag}

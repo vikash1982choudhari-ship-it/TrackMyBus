@@ -22,7 +22,6 @@ import {
   X,
 } from 'lucide-react';
 import { auth, logOut, testConnection } from './lib/firebase.ts';
-import { seedSampleSchoolData } from './lib/seedData.ts';
 import {
   logoutSession,
   restoreSession,
@@ -31,18 +30,15 @@ import {
   type AuthUser,
 } from './lib/authClient.ts';
 import { useSchoolData } from './hooks/useSchoolData.ts';
-import { useDemoSchoolData } from './hooks/useDemoSchoolData.ts';
 import { useLiveSocket } from './hooks/useLiveSocket.ts';
 import { BRAND } from './config/brand.ts';
 import { apiUrl } from './config/runtime.ts';
-import { DEMO_MODE, DEMO_SCHOOL_ID, buildDemoAuthUser } from './config/demo.ts';
 import {
   checkForSelfHostedOtaUpdate,
   markOtaBundleReady,
   type OtaUpdateStatus,
 } from './lib/otaUpdater.ts';
 import { UpdateNoticeBanner } from './components/UpdateNoticeBanner.tsx';
-import { DemoRoleSelector } from './components/DemoRoleSelector.tsx';
 import { TrackMyBusLogo } from './components/TrackMyBusLogo.tsx';
 import { SplashScreen } from './components/SplashScreen.tsx';
 import { AboutView } from './components/AboutView.tsx';
@@ -112,26 +108,6 @@ function AppInner() {
   const [initAttempt, setInitAttempt] = useState(0);
 
   const [onSuperRoute, setOnSuperRoute] = useState<boolean>(() => isHiddenSuperAdminRoute());
-  const [demoRole, setDemoRole] = useState<AppAuthRole | null>(() => {
-    if (!DEMO_MODE || typeof window === 'undefined') return null;
-    const raw = new URLSearchParams(window.location.search).get('demoRole');
-    const allowed: AppAuthRole[] = [
-      'super_admin',
-      'principal',
-      'admin',
-      'teacher',
-      'driver',
-      'conductor',
-      'parent',
-      'school_staff',
-    ];
-    return raw && allowed.includes(raw as AppAuthRole) ? (raw as AppAuthRole) : null;
-  });
-  const [demoBusId] = useState<string | undefined>(() => {
-    if (!DEMO_MODE || typeof window === 'undefined') return undefined;
-    const raw = new URLSearchParams(window.location.search).get('busId');
-    return raw && /^demo_bus_[1-3]$/.test(raw) ? raw : undefined;
-  });
   const [portal, setPortal] = useState<PortalView>('admin');
   const [adminSection, setAdminSection] = useState('dashboard');
   const [showAboutModal, setShowAboutModal] = useState(false);
@@ -169,11 +145,7 @@ function AppInner() {
     setSplashPhase('loading');
     setInitError(null);
     setSplashStatus(
-      DEMO_MODE
-        ? 'Loading TrackMyBus Demo Workspace...'
-        : isReplay
-        ? 'Launching TrackMyBus...'
-        : 'Restoring secure session...'
+      isReplay ? 'Launching TrackMyBus...' : 'Restoring secure session...'
     );
 
     if (authUnsubRef.current) {
@@ -198,52 +170,39 @@ function AppInner() {
         }
       })();
 
-      if (DEMO_MODE) {
-        // Temporary Demo Mode: skip login/session/Firebase auth blocking on startup
-        if (!isReplay) {
-          await healthCheck.catch(() => {
-            // Allow offline demo testing even if health check is slow
-          });
+      const fbAuthPromise = new Promise<User | null>((resolve, reject) => {
+        try {
+          const unsub = onAuthStateChanged(
+            auth,
+            (nextUser) => {
+              setFirebaseUser(nextUser);
+              resolve(nextUser);
+            },
+            (err) => {
+              reject(err);
+            }
+          );
+          authUnsubRef.current = unsub;
+        } catch (err) {
+          reject(err);
         }
-        if (settled) return;
-        settled = true;
-        window.clearTimeout(timeoutId);
-        setAuthReady(true);
-      } else {
-        const fbAuthPromise = new Promise<User | null>((resolve, reject) => {
-          try {
-            const unsub = onAuthStateChanged(
-              auth,
-              (nextUser) => {
-                setFirebaseUser(nextUser);
-                resolve(nextUser);
-              },
-              (err) => {
-                reject(err);
-              }
-            );
-            authUnsubRef.current = unsub;
-          } catch (err) {
-            reject(err);
-          }
-        });
+      });
 
-        const [, restoredBackendUser] = await Promise.all([
-          fbAuthPromise,
-          isReplay ? Promise.resolve(backendUser) : restoreSession(),
-          isReplay ? Promise.resolve() : healthCheck,
-          isReplay ? Promise.resolve() : testConnection(),
-        ]);
+      const [, restoredBackendUser] = await Promise.all([
+        fbAuthPromise,
+        isReplay ? Promise.resolve(backendUser) : restoreSession(),
+        isReplay ? Promise.resolve() : healthCheck,
+        isReplay ? Promise.resolve() : testConnection(),
+      ]);
 
-        if (settled) return;
-        settled = true;
-        window.clearTimeout(timeoutId);
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timeoutId);
 
-        if (!isReplay) {
-          setBackendUser(restoredBackendUser);
-        }
-        setAuthReady(true);
+      if (!isReplay) {
+        setBackendUser(restoredBackendUser);
       }
+      setAuthReady(true);
 
       const elapsed = Date.now() - mountedAtRef.current;
       const remaining = Math.max(0, MIN_SPLASH_MS - elapsed);
@@ -275,29 +234,33 @@ function AppInner() {
     };
   }, [runInitialization, initAttempt]);
 
-  const prodData = useSchoolData(DEMO_MODE ? null : firebaseUser, authReady && !DEMO_MODE);
-  const demoData = useDemoSchoolData(demoRole || 'admin');
-  const data = DEMO_MODE ? demoData : prodData;
-  const activeDemoUser = useMemo(
-    () => (DEMO_MODE && demoRole ? buildDemoAuthUser(demoRole) : null),
-    [demoRole]
-  );
+  const data = useSchoolData(firebaseUser, authReady, backendUser?.schoolId);
 
-  // Authoritative role resolution: Demo Mode uses selected demoRole; production uses backend/Firebase auth
-  const effectiveAuthUser = DEMO_MODE ? activeDemoUser : backendUser;
-  const isAuthenticated = DEMO_MODE
-    ? Boolean(demoRole)
-    : Boolean(backendUser || firebaseUser);
-  const effectiveRole: AppAuthRole = DEMO_MODE
-    ? demoRole || 'admin'
-    : backendUser
+  // Authoritative role resolution strictly from backend session or Firebase role profile
+  const effectiveAuthUser = backendUser;
+  const isAuthenticated = Boolean(backendUser || firebaseUser);
+  const effectiveRole: AppAuthRole = backendUser
     ? backendUser.role
-    : prodData.isAdminUser
+    : data.isAdminUser
     ? 'admin'
     : 'parent';
   const isAdminSession = effectiveRole === 'admin' || effectiveRole === 'principal';
 
-  // Route automatically to the authenticated / selected role dashboard
+  // Prevent URL tampering: non-super-admin users can never remain on /super-admin routes
+  useEffect(() => {
+    if (!authReady || !onSuperRoute) return;
+    if (effectiveRole !== 'super_admin') {
+      if (window.location.hash.startsWith('#/super-admin')) {
+        window.location.hash = '';
+      }
+      if (window.location.pathname.startsWith('/super-admin')) {
+        window.history.replaceState({}, '', '/');
+      }
+      setOnSuperRoute(false);
+    }
+  }, [authReady, onSuperRoute, effectiveRole]);
+
+  // Route automatically to the authenticated role dashboard
   useEffect(() => {
     if (!authReady || !isAuthenticated || effectiveRole === 'super_admin') return;
     setPortal(effectiveRole === 'principal' ? 'admin' : effectiveRole);
@@ -310,7 +273,6 @@ function AppInner() {
   // Sync live Firestore counts to the backend so Super Admin overview stays current
   useEffect(() => {
     if (
-      DEMO_MODE ||
       !authReady ||
       !firebaseUser ||
       !backendUser ||
@@ -354,37 +316,103 @@ function AppInner() {
     data.alerts,
   ]);
 
-  const allowedBusIds = useMemo(() => {
-    if (portal === 'parent' || effectiveRole === 'parent') {
-      return Array.from(new Set(data.students.map((s) => s.busId).filter(Boolean)));
+  const effectiveUid = effectiveAuthUser?.userId || firebaseUser?.uid || 'user';
+  const linkedEntityId = effectiveAuthUser?.linkedEntityId || '';
+
+  // Strictly scoped records for driver, conductor, and parent accounts
+  const parentChildren = useMemo(() => {
+    if (effectiveRole !== 'parent') return data.students;
+    return data.students.filter(
+      (s) =>
+        (Array.isArray(s.parentUids) &&
+          (s.parentUids.includes(effectiveUid) ||
+            (firebaseUser?.uid ? s.parentUids.includes(firebaseUser.uid) : false))) ||
+        (linkedEntityId && s.parentId === linkedEntityId)
+    );
+  }, [effectiveRole, data.students, effectiveUid, firebaseUser?.uid, linkedEntityId]);
+
+  const scopedBuses = useMemo(() => {
+    if (effectiveRole === 'driver') {
+      const myDriverIds = new Set(
+        data.drivers
+          .filter(
+            (d) =>
+              d.uid === effectiveUid ||
+              (firebaseUser?.uid ? d.uid === firebaseUser.uid : false) ||
+              (linkedEntityId && d.id === linkedEntityId)
+          )
+          .map((d) => d.id)
+      );
+      if (linkedEntityId) myDriverIds.add(linkedEntityId);
+      const myAssignedBusIds = new Set(
+        data.drivers
+          .filter((d) => myDriverIds.has(d.id))
+          .map((d) => d.assignedBusId)
+          .filter(Boolean)
+      );
+      return data.buses.filter(
+        (b) => (b.driverId && myDriverIds.has(b.driverId)) || myAssignedBusIds.has(b.id)
+      );
     }
-    if (
-      isAdminSession ||
-      effectiveRole === 'super_admin' ||
-      effectiveRole === 'teacher' ||
-      effectiveRole === 'school_staff' ||
-      effectiveRole === 'driver' ||
-      effectiveRole === 'conductor'
-    ) {
+    if (effectiveRole === 'conductor') {
+      const myConductorIds = new Set(
+        data.conductors
+          .filter(
+            (c) =>
+              c.uid === effectiveUid ||
+              (firebaseUser?.uid ? c.uid === firebaseUser.uid : false) ||
+              (linkedEntityId && c.id === linkedEntityId)
+          )
+          .map((c) => c.id)
+      );
+      if (linkedEntityId) myConductorIds.add(linkedEntityId);
+      const myAssignedBusIds = new Set(
+        data.conductors
+          .filter((c) => myConductorIds.has(c.id))
+          .map((c) => c.assignedBusId)
+          .filter(Boolean)
+      );
+      return data.buses.filter(
+        (b) => (b.conductorId && myConductorIds.has(b.conductorId)) || myAssignedBusIds.has(b.id)
+      );
+    }
+    if (effectiveRole === 'parent') {
+      const childBusIds = new Set(parentChildren.map((s) => s.busId).filter(Boolean));
+      return data.buses.filter((b) => childBusIds.has(b.id));
+    }
+    return data.buses;
+  }, [
+    effectiveRole,
+    effectiveUid,
+    firebaseUser?.uid,
+    linkedEntityId,
+    data.drivers,
+    data.conductors,
+    data.buses,
+    parentChildren,
+  ]);
+
+  const scopedTrips = useMemo(() => {
+    if (effectiveRole === 'driver' || effectiveRole === 'conductor' || effectiveRole === 'parent') {
+      const busIdSet = new Set(scopedBuses.map((b) => b.id));
+      return data.trips.filter((t) => busIdSet.has(t.busId));
+    }
+    return data.trips;
+  }, [effectiveRole, scopedBuses, data.trips]);
+
+  const allowedBusIds = useMemo(() => {
+    if (effectiveRole === 'super_admin') {
       return data.buses.map((b) => b.id);
     }
-    return Array.from(new Set(data.students.map((s) => s.busId).filter(Boolean)));
-  }, [isAdminSession, effectiveRole, portal, data.buses, data.students]);
+    return scopedBuses.map((b) => b.id);
+  }, [effectiveRole, data.buses, scopedBuses]);
 
   const socket = useLiveSocket(
     isAdminSession ? portal : effectiveRole,
     allowedBusIds,
     Boolean(isAuthenticated && authReady),
     {
-      demoMode: DEMO_MODE,
-      demoSchoolId: DEMO_SCHOOL_ID,
-      schoolId: DEMO_MODE
-        ? effectiveRole === 'super_admin'
-          ? undefined
-          : DEMO_SCHOOL_ID
-        : effectiveRole === 'super_admin'
-        ? undefined
-        : effectiveAuthUser?.schoolId,
+      schoolId: effectiveRole === 'super_admin' ? undefined : effectiveAuthUser?.schoolId,
     }
   );
 
@@ -421,13 +449,6 @@ function AppInner() {
     setMobileMenuOpen(false);
     setShowAboutModal(false);
     setShowChangePassword(false);
-    if (DEMO_MODE) {
-      setDemoRole(null);
-      setPortal('admin');
-      setAdminSection('dashboard');
-      setToast(null);
-      return;
-    }
     try {
       await logoutSession();
     } catch {
@@ -470,54 +491,21 @@ function AppInner() {
     return splashOverlay;
   }
 
-  // DEMO MODE: Splash Screen -> Demo Role Selector -> Selected Dashboard
-  if (DEMO_MODE) {
-    if (!demoRole) {
-      return (
-        <>
-          {splashOverlay}
-          <DemoRoleSelector
-            onSelectRole={(role) => {
-              setDemoRole(role);
-              setPortal(role === 'principal' || role === 'super_admin' ? 'admin' : role);
-              setAdminSection('dashboard');
-              setShowAboutModal(false);
-              setToast(`DEMO MODE: Opened ${ROLE_LABELS[role]} dashboard (TEST DATA).`);
-            }}
-            onResetDemoData={() => {
-              demoData.resetDemoData();
-              setToast('Demo records reset to default TEST DATA.');
-            }}
-            onReplaySplash={handleReplaySplash}
-          />
-        </>
-      );
-    }
-
-    if (demoRole === 'super_admin') {
-      return (
-        <>
-          {splashOverlay}
-          <SuperAdminPortal
-            demoMode
-            currentUser={activeDemoUser}
-            livePackets={socket.liveBuses}
-            buses={demoData.buses}
-            routes={demoData.routes}
-            stops={demoData.stops}
-            settings={demoData.settings}
-            onAuthenticated={() => {}}
-            onUserUpdated={() => {}}
-            onLoggedOut={() => setDemoRole(null)}
-            onExitToPublicLogin={() => setDemoRole(null)}
-          />
-        </>
-      );
-    }
+  // Unauthenticated users ALWAYS see the single unified Login screen (even at /super-admin)
+  if (!isAuthenticated) {
+    return (
+      <>
+        {splashOverlay}
+        <SignInScreen
+          onCredentialLogin={handleCredentialLogin}
+          onReplaySplash={handleReplaySplash}
+        />
+      </>
+    );
   }
 
-  // PRODUCTION AUTH: Hidden protected Super Admin Platform Console route
-  if (!DEMO_MODE && (onSuperRoute || backendUser?.role === 'super_admin')) {
+  // Only verified Super Admin sessions can ever open the Platform Owner Console
+  if (effectiveRole === 'super_admin' && backendUser) {
     return (
       <>
         {splashOverlay}
@@ -538,44 +526,13 @@ function AppInner() {
             setToast(null);
           }}
           onExitToPublicLogin={() => {
-            if (backendUser?.role === 'super_admin') {
-              void handleSecureLogout().then(handleExitSuperRoute);
-            } else {
-              handleExitSuperRoute();
-            }
+            void handleSecureLogout().then(handleExitSuperRoute);
           }}
         />
       </>
     );
   }
 
-  if (!DEMO_MODE && !isAuthenticated) {
-    return (
-      <>
-        {splashOverlay}
-        <SignInScreen
-          onCredentialLogin={handleCredentialLogin}
-          onReplaySplash={handleReplaySplash}
-        />
-      </>
-    );
-  }
-
-  const handleSeed = async () => {
-    if (!firebaseUser) {
-      setToast('Connect via Google Cloud Sync to seed Firestore sample records.');
-      return;
-    }
-    const res = await seedSampleSchoolData(
-      firebaseUser.uid,
-      firebaseUser.email || '',
-      firebaseUser.displayName || 'Transport Administrator'
-    );
-    setToast(res.message);
-    await data.refreshReferenceData();
-  };
-
-  const effectiveUid = effectiveAuthUser?.userId || firebaseUser?.uid || 'user';
   const effectiveName =
     effectiveAuthUser?.displayName ||
     firebaseUser?.displayName ||
@@ -588,7 +545,7 @@ function AppInner() {
       {splashOverlay}
 
       {/* Forced or Voluntary Change Password Modal */}
-      {!DEMO_MODE && backendUser && (backendUser.mustChangePassword || showChangePassword) && (
+      {backendUser && (backendUser.mustChangePassword || showChangePassword) && (
         <ChangePasswordModal
           user={backendUser}
           forced={backendUser.mustChangePassword}
@@ -611,39 +568,6 @@ function AppInner() {
             wordmarkClassName="text-base"
           />
         </div>
-
-        {/* Workspace Switcher ONLY for verified Admin role */}
-        {isAdminSession && (
-          <div className="p-4 border-b border-slate-200">
-            <div className="text-xs font-medium text-slate-500 mb-2">Role Workspace</div>
-            <div className="grid grid-cols-2 gap-1.5">
-              {[
-                { id: 'admin', label: 'Admin' },
-                { id: 'teacher', label: 'Teacher' },
-                { id: 'driver', label: 'Driver' },
-                { id: 'conductor', label: 'Conductor' },
-                { id: 'school_staff', label: 'Gate Staff' },
-                { id: 'parent', label: 'Parent' },
-              ].map((r) => (
-                <button
-                  key={r.id}
-                  type="button"
-                  onClick={() => {
-                    setPortal(r.id as PortalView);
-                    setShowAboutModal(false);
-                  }}
-                  className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap ${
-                    portal === r.id
-                      ? 'bg-[#1D4ED8] text-white'
-                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                  }`}
-                >
-                  {r.label}
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
 
         {/* Navigation Links */}
         <nav className="flex-1 p-3 space-y-0.5 overflow-y-auto">
@@ -693,7 +617,7 @@ function AppInner() {
                   ? 'Strictly scoped to your linked children and their assigned bus.'
                   : 'Mobile-friendly touch layout ready for field devices.'}
               </p>
-              {!DEMO_MODE && backendUser && (
+              {backendUser && (
                 <button
                   type="button"
                   onClick={() => setShowChangePassword(true)}
@@ -737,13 +661,13 @@ function AppInner() {
               type="button"
               onClick={handleSecureLogout}
               className="p-2 text-slate-500 hover:text-red-600 rounded-lg hover:bg-red-50 cursor-pointer shrink-0"
-              aria-label={DEMO_MODE ? 'Switch Role' : 'Logout'}
-              title={DEMO_MODE ? 'Switch Role' : 'Logout'}
+              aria-label="Logout"
+              title="Logout"
             >
               <LogOut className="w-4 h-4" />
             </button>
           </div>
-          {!DEMO_MODE && backendUser && isAdminSession && (
+          {backendUser && isAdminSession && (
             <button
               type="button"
               onClick={() => setShowChangePassword(true)}
@@ -795,7 +719,7 @@ function AppInner() {
                 ? `${effectiveAuthUser.schoolName}${effectiveAuthUser.schoolCode ? ` (${effectiveAuthUser.schoolCode})` : ''}`
                 : data.school?.name || BRAND.tagline}
             </span>
-            {!DEMO_MODE && backendUser && (
+            {backendUser && (
               <button
                 type="button"
                 onClick={() => setShowChangePassword(true)}
@@ -827,7 +751,7 @@ function AppInner() {
               onClick={handleSecureLogout}
               className="lg:hidden px-3 py-1.5 text-xs font-medium text-slate-700 border border-slate-200 rounded-lg cursor-pointer hover:bg-slate-50"
             >
-              {DEMO_MODE ? 'Switch Role' : 'Logout'}
+              Logout
             </button>
           </div>
         </header>
@@ -839,28 +763,6 @@ function AppInner() {
               <TrackMyBusLogo size={34} withWordmark showTagline />
               <span className="text-[11px] font-medium text-slate-500">{effectiveSubtitle}</span>
             </div>
-            {isAdminSession && (
-              <div className="flex flex-wrap gap-1.5">
-                {(['admin', 'teacher', 'driver', 'conductor', 'school_staff', 'parent'] as PortalView[]).map(
-                  (r) => (
-                    <button
-                      key={r}
-                      type="button"
-                      onClick={() => {
-                        setPortal(r);
-                        setShowAboutModal(false);
-                        setMobileMenuOpen(false);
-                      }}
-                      className={`px-3 py-1.5 text-xs font-medium rounded-md capitalize ${
-                        portal === r ? 'bg-[#1D4ED8] text-white' : 'bg-slate-100 text-slate-700'
-                      }`}
-                    >
-                      {r.replace('_', ' ')}
-                    </button>
-                  )
-                )}
-              </div>
-            )}
             {portal === 'admin' && isAdminSession ? (
               <div className="grid grid-cols-2 gap-1.5">
                 {ADMIN_NAV.map((item) => (
@@ -884,7 +786,7 @@ function AppInner() {
               </div>
             ) : (
               <div className="grid grid-cols-2 gap-1.5">
-                {!DEMO_MODE && backendUser && (
+                {backendUser && (
                   <button
                     type="button"
                     onClick={() => {
@@ -933,37 +835,6 @@ function AppInner() {
 
         <UpdateNoticeBanner status={otaStatus} />
 
-        {/* Persistent Temporary Demo Mode Strip */}
-        {DEMO_MODE && (
-          <div className="bg-amber-50 border-b border-amber-200 px-4 lg:px-8 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900">
-            <div>
-              <span className="font-bold">DEMO MODE · TEST DATA</span>
-              <span className="ml-2 text-amber-800">
-                Sample students/buses are synthetic TEST DATA. Real Mobile GPS streams live across phones via the backend server.
-              </span>
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  demoData.resetDemoData();
-                  setToast('Demo records reset to default TEST DATA.');
-                }}
-                className="px-2.5 py-1 rounded-lg bg-white border border-amber-300 text-amber-900 font-medium hover:bg-amber-100 cursor-pointer"
-              >
-                Reset Data
-              </button>
-              <button
-                type="button"
-                onClick={() => setDemoRole(null)}
-                className="px-2.5 py-1 rounded-lg bg-[#1D4ED8] text-white font-semibold hover:bg-[#1E40AF] cursor-pointer"
-              >
-                Switch Role
-              </button>
-            </div>
-          </div>
-        )}
-
         <main className="flex-1 p-4 lg:p-8 max-w-[1440px] w-full mx-auto">
           {showAboutModal ? (
             <AboutView
@@ -993,24 +864,11 @@ function AppInner() {
                 alerts={data.alerts}
                 livePackets={socket.liveBuses}
                 settings={data.settings}
-                onSeedData={
-                  DEMO_MODE
-                    ? async () => {
-                        demoData.resetDemoData();
-                        setToast('Demo records reset to default TEST DATA.');
-                      }
-                    : handleSeed
-                }
                 onNavigateSection={setAdminSection}
                 onUpdateAlert={data.updateAlertStatus}
               />
             ) : adminSection === 'accounts' ? (
               <UserAccountsView
-                demoMode={DEMO_MODE}
-                demoAccounts={demoData.demoAccounts}
-                onDemoCreateAccount={demoData.addDemoAccount}
-                onDemoToggleStatus={demoData.toggleDemoAccountStatus}
-                onDemoDeleteAccount={demoData.deleteDemoAccount}
                 currentUserId={effectiveAuthUser?.userId || null}
                 hasBackendAdminSession={
                   effectiveAuthUser?.role === 'admin' || effectiveAuthUser?.role === 'principal'
@@ -1058,18 +916,15 @@ function AppInner() {
                 studentAssignments={data.studentAssignments}
                 settings={data.settings}
                 onAddStudent={data.addStudent}
-                onUpdateStudent={DEMO_MODE ? demoData.updateStudent : undefined}
+                onUpdateStudent={data.updateStudent}
                 onReassignStudent={data.reassignStudentBus}
                 onDeleteStudent={data.deleteStudent}
                 onRegenerateQr={data.regenerateQrToken}
                 onRevokeQr={data.revokeQrToken}
                 onAddParent={data.addParent}
                 onAddBus={data.addBus}
-                onDeleteBus={DEMO_MODE ? demoData.deleteBus : undefined}
                 onAddStop={data.addStop}
-                onDeleteStop={DEMO_MODE ? demoData.deleteStop : undefined}
                 onAddRoute={data.addRoute}
-                onDeleteRoute={DEMO_MODE ? demoData.deleteRoute : undefined}
                 onAddStaff={data.addStaffMember}
                 onCreateTrip={data.createTrip}
                 onManualCorrect={data.manualCorrectAttendance}
@@ -1100,8 +955,7 @@ function AppInner() {
             />
           ) : portal === 'driver' && (isAdminSession || effectiveRole === 'driver') ? (
             <DriverPortal
-              demoMode={DEMO_MODE}
-              initialBusId={demoBusId}
+              schoolId={effectiveAuthUser?.schoolId}
               schoolName={effectiveAuthUser?.schoolName || data.school?.name}
               transportMode={socket.transportMode}
               serverSyncState={socket.serverSyncState}
@@ -1114,15 +968,13 @@ function AppInner() {
               lastSendError={socket.lastSendError}
               hasPendingFix={socket.hasPendingFix}
               onRetrySync={socket.retryQueuedSync}
-              onDemoUpdateTrip={DEMO_MODE ? demoData.updateTrip : undefined}
-              onDemoUpdateBus={DEMO_MODE ? demoData.updateBus : undefined}
               userUid={effectiveUid}
               userName={effectiveName}
-              buses={data.buses}
+              buses={scopedBuses}
               routes={data.routes}
               stops={data.stops}
               drivers={data.drivers}
-              trips={data.trips}
+              trips={scopedTrips}
               students={data.students}
               livePackets={socket.liveBuses}
               settings={data.settings}
@@ -1135,14 +987,13 @@ function AppInner() {
           ) : (portal === 'conductor' || portal === 'school_staff') &&
             (isAdminSession || effectiveRole === 'conductor' || effectiveRole === 'school_staff') ? (
             <ConductorPortal
-              demoMode={DEMO_MODE}
               mode={isAdminSession ? portal : effectiveRole === 'school_staff' ? 'school_staff' : 'conductor'}
               staffName={effectiveName}
               schoolName={effectiveAuthUser?.schoolName || data.school?.name}
-              buses={data.buses}
+              buses={effectiveRole === 'conductor' ? scopedBuses : data.buses}
               routes={data.routes}
               stops={data.stops}
-              trips={data.trips}
+              trips={effectiveRole === 'conductor' ? scopedTrips : data.trips}
               students={data.students}
               qrTokens={data.qrTokens}
               attendance={data.attendance}
@@ -1154,19 +1005,13 @@ function AppInner() {
             />
           ) : (
             <ParentPortal
-              demoMode={DEMO_MODE}
-              initialBusId={demoBusId}
               transportMode={socket.transportMode}
               isOnline={socket.isOnline}
               lastServerSyncAt={socket.lastServerSyncAt}
               onRefreshLive={socket.refreshLiveState}
               school={data.school}
-              childrenList={
-                DEMO_MODE
-                  ? data.students.filter((s) => s.parentId === 'demo_par_1' || s.parentUids?.includes('demo.parent'))
-                  : data.students
-              }
-              buses={data.buses}
+              childrenList={parentChildren}
+              buses={scopedBuses}
               routes={data.routes}
               stops={data.stops}
               drivers={data.drivers}

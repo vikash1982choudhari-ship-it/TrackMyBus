@@ -6,16 +6,20 @@ import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { z } from 'zod';
 import { createServer as createViteServer } from 'vite';
-import { createAuthRouter } from './server/auth.ts';
+import {
+  createAuthRouter,
+  getAuthenticatedUserFromRequest,
+  registerSchoolRevocationListener,
+  registerUserRevocationListener,
+  requireAuth,
+  type AuthedRequest,
+} from './server/auth.ts';
 import { createTenantRouter } from './server/tenant.ts';
 import {
-  ALLOWED_DEMO_BUS_IDS,
-  ALLOWED_DEMO_SCHOOL_IDS,
-  createDemoGpsHub,
-  type DemoLiveBusRecord,
+  createGpsRelayHub,
   type DriverGpsState,
-  type GpsSourceType,
-} from './server/demoGps.ts';
+  type LiveGpsBusRecord,
+} from './server/gpsRelay.ts';
 
 dotenv.config();
 
@@ -198,17 +202,18 @@ interface LiveBusState {
   speedKmh: number;
   heading: number;
   status: string;
-  gpsSource?: GpsSourceType;
+  gpsSource?: 'device_gps';
   driverState?: DriverGpsState;
   deviceLabel?: string;
   recordedAt?: string;
   serverReceivedAt?: string;
   updatedAt: string;
-  trail?: DemoLiveBusRecord['trail'];
+  trail?: LiveGpsBusRecord['trail'];
 }
 
 interface ClientMeta {
   ws: WebSocket;
+  userId?: string;
   role: string;
   schoolId?: string;
   busRooms: Set<string>;
@@ -229,7 +234,7 @@ const gpsPayloadSchema = z.object({
   speedKmh: z.number().finite().min(0).max(200).default(0),
   heading: z.number().finite().min(0).max(360).default(0),
   status: z.string().max(40).default('in_progress'),
-  gpsSource: z.enum(['device_gps', 'simulated']).optional(),
+  gpsSource: z.literal('device_gps').default('device_gps'),
   driverState: z
     .enum([
       'idle',
@@ -326,7 +331,7 @@ CREATE TABLE school_users (
   school_id VARCHAR(64) NOT NULL REFERENCES schools(school_id) ON DELETE CASCADE,
   user_id VARCHAR(40) UNIQUE NOT NULL,
   display_name VARCHAR(120) NOT NULL,
-  role VARCHAR(24) NOT NULL CHECK (role IN ('principal', 'admin', 'driver', 'conductor', 'school_staff', 'parent')),
+  role VARCHAR(24) NOT NULL CHECK (role IN ('principal', 'admin', 'teacher', 'driver', 'conductor', 'school_staff', 'parent')),
   linked_entity_id VARCHAR(128),
   password_hash TEXT NOT NULL,
   must_change_password BOOLEAN NOT NULL DEFAULT TRUE,
@@ -466,7 +471,7 @@ async function startServer() {
     }
   }
 
-  const demoGpsHub = createDemoGpsHub((record) => {
+  const gpsRelayHub = createGpsRelayHub((record) => {
     liveBusState.set(`${record.schoolId}::${record.busId}`, record);
     broadcastToAuthorized(
       JSON.stringify({ type: 'gps:update', data: record }),
@@ -477,7 +482,7 @@ async function startServer() {
 
   app.use('/api', createAuthRouter());
   app.use('/api', createTenantRouter());
-  app.use('/api', demoGpsHub.router);
+  app.use('/api', gpsRelayHub.router);
 
   app.get('/api/health', (_req, res) => {
     res.json({
@@ -490,8 +495,12 @@ async function startServer() {
     });
   });
 
-  app.get('/api/live-buses', (_req, res) => {
-    res.json({ buses: Array.from(liveBusState.values()) });
+  app.get('/api/live-buses', requireAuth, (req, res) => {
+    const caller = (req as AuthedRequest).authUser!;
+    const buses = Array.from(liveBusState.values()).filter(
+      (b) => caller.role === 'super_admin' || b.schoolId === caller.schoolId
+    );
+    res.json({ buses });
   });
 
   app.get('/api/architecture/schema.sql', (_req, res) => {
@@ -866,10 +875,39 @@ async function startServer() {
     },
   });
 
-  wss.on('connection', (ws) => {
+  registerUserRevocationListener((revokedUserId) => {
+    for (const meta of Array.from(clients)) {
+      if (meta.userId === revokedUserId) {
+        clients.delete(meta);
+        try {
+          meta.ws.close(4001, 'Session revoked');
+        } catch {
+          // ignore close error
+        }
+      }
+    }
+  });
+
+  registerSchoolRevocationListener((revokedSchoolId) => {
+    for (const meta of Array.from(clients)) {
+      if (meta.role !== 'super_admin' && meta.schoolId === revokedSchoolId) {
+        clients.delete(meta);
+        try {
+          meta.ws.close(4001, 'School deactivated');
+        } catch {
+          // ignore close error
+        }
+      }
+    }
+  });
+
+  wss.on('connection', (ws, req) => {
+    const authRes = getAuthenticatedUserFromRequest(req as express.Request, true);
     const meta: ClientMeta = {
       ws,
-      role: 'parent',
+      userId: authRes?.account.userId,
+      role: authRes?.account.role || 'parent',
+      schoolId: authRes?.account.schoolId,
       busRooms: new Set<string>(),
     };
     clients.add(meta);
@@ -910,31 +948,25 @@ async function startServer() {
 
         const gps = gpsPayloadSchema.safeParse(parsed);
         if (gps.success) {
-          const demoSchoolId = gps.data.schoolId || 'demo_sch_vda_01';
-          if (ALLOWED_DEMO_SCHOOL_IDS.has(demoSchoolId) && ALLOWED_DEMO_BUS_IDS.has(gps.data.busId)) {
-            demoGpsHub.ingestUpdate({
-              schoolId: demoSchoolId,
-              busId: gps.data.busId,
-              tripId: gps.data.tripId,
-              routeId: gps.data.routeId,
-              lat: gps.data.lat,
-              lng: gps.data.lng,
-              accuracyMeters: gps.data.accuracyMeters,
-              speedKmh: gps.data.speedKmh,
-              heading: gps.data.heading,
-              status: gps.data.status,
-              gpsSource: gps.data.gpsSource || 'device_gps',
-              driverState: gps.data.driverState || 'active',
-              deviceLabel: gps.data.deviceLabel,
-              recordedAt: gps.data.recordedAt,
-              resetTrail: gps.data.resetTrail,
-            });
+          const targetSchoolId = gps.data.schoolId || meta.schoolId;
+          if (!targetSchoolId || targetSchoolId === 'platform') {
             return;
           }
-
-          const nowIso = new Date().toISOString();
-          const state: LiveBusState = {
-            schoolId: gps.data.schoolId,
+          // Enforce school-wise isolation: non-super_admin cannot publish to another school
+          if (meta.role !== 'super_admin' && meta.schoolId && targetSchoolId !== meta.schoolId) {
+            return;
+          }
+          // Only drivers and school admins may publish GPS coordinates via WebSocket
+          if (
+            meta.role !== 'driver' &&
+            meta.role !== 'admin' &&
+            meta.role !== 'principal' &&
+            meta.role !== 'super_admin'
+          ) {
+            return;
+          }
+          gpsRelayHub.ingestUpdate({
+            schoolId: targetSchoolId,
             busId: gps.data.busId,
             tripId: gps.data.tripId,
             routeId: gps.data.routeId,
@@ -944,19 +976,12 @@ async function startServer() {
             speedKmh: gps.data.speedKmh,
             heading: gps.data.heading,
             status: gps.data.status,
-            gpsSource: gps.data.gpsSource || 'device_gps',
+            gpsSource: 'device_gps',
             driverState: gps.data.driverState || 'active',
             deviceLabel: gps.data.deviceLabel,
-            recordedAt: gps.data.recordedAt || nowIso,
-            serverReceivedAt: nowIso,
-            updatedAt: gps.data.updatedAt || nowIso,
-          };
-          liveBusState.set(`${state.schoolId || 'default'}::${state.busId}`, state);
-          broadcastToAuthorized(
-            JSON.stringify({ type: 'gps:update', data: state }),
-            state.busId,
-            state.schoolId
-          );
+            recordedAt: gps.data.recordedAt,
+            resetTrail: gps.data.resetTrail,
+          });
           return;
         }
 
@@ -989,6 +1014,11 @@ async function startServer() {
   server.keepAliveTimeout = 65_000;
   server.headersTimeout = 66_000;
 
+  // Explicit JSON 404 for unknown /api routes (prevents SPA HTML fallback returning HTTP 200)
+  app.use('/api', (_req: express.Request, res: express.Response) => {
+    res.status(404).json({ ok: false, error: 'API endpoint not found.' });
+  });
+
   // Global safe API JSON error handler (avoids crashing Express on unexpected errors)
   app.use('/api', (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
     console.error('[API Error]', err instanceof Error ? err.message : err);
@@ -1015,11 +1045,11 @@ async function startServer() {
   }
 
   server.listen(PORT, HOST, () => {
-    console.log(`SafeRide India server running at http://${HOST}:${PORT}`);
+    console.log(`TrackMyBus server running at http://${HOST}:${PORT}`);
   });
 }
 
 startServer().catch((err) => {
-  console.error('Failed to start SafeRide India server:', err);
+  console.error('Failed to start TrackMyBus server:', err);
   process.exit(1);
 });

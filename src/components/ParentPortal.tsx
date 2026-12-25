@@ -53,8 +53,6 @@ interface ParentPortalProps {
   notifications: AppNotification[];
   livePackets: Record<string, LiveGpsPacket>;
   settings: AppSetting | null;
-  demoMode?: boolean;
-  initialBusId?: string;
   transportMode?: LiveTransportMode;
   isOnline?: boolean;
   lastServerSyncAt?: string | null;
@@ -73,21 +71,12 @@ export function ParentPortal({
   notifications,
   livePackets,
   settings,
-  demoMode = false,
-  initialBusId,
   transportMode = 'connecting',
   isOnline = true,
   lastServerSyncAt = null,
   onRefreshLive,
 }: ParentPortalProps) {
-  const [selectedChildId, setSelectedChildId] = useState(() => {
-    if (initialBusId) {
-      const match = childrenList.find((c) => c.busId === initialBusId);
-      if (match) return match.id;
-    }
-    return childrenList[0]?.id || '';
-  });
-  const [overrideBusId, setOverrideBusId] = useState<string>(initialBusId || '');
+  const [selectedChildId, setSelectedChildId] = useState(() => childrenList[0]?.id || '');
   const [parentPin, setParentPin] = useState<{ lat: number; lng: number } | null>(null);
   const [pinError, setPinError] = useState<string>('');
   const [locatingParent, setLocatingParent] = useState(false);
@@ -101,14 +90,10 @@ export function ParentPortal({
   }, []);
 
   useEffect(() => {
-    if (initialBusId) {
-      setOverrideBusId(initialBusId);
-      const match = childrenList.find((c) => c.busId === initialBusId);
-      if (match) setSelectedChildId(match.id);
-    } else if (!selectedChildId && childrenList.length > 0) {
+    if (!selectedChildId && childrenList.length > 0) {
       setSelectedChildId(childrenList[0].id);
     }
-  }, [childrenList, selectedChildId, initialBusId]);
+  }, [childrenList, selectedChildId]);
 
   if (childrenList.length === 0) {
     return (
@@ -125,8 +110,7 @@ export function ParentPortal({
   }
 
   const child = childrenList.find((c) => c.id === selectedChildId) || childrenList[0];
-  const targetBusId = demoMode && overrideBusId ? overrideBusId : child.busId;
-  const bus = buses.find((b) => b.id === targetBusId) || buses.find((b) => b.id === child.busId);
+  const bus = buses.find((b) => b.id === child.busId);
   const route = routes.find((r) => r.id === (bus?.routeId || child.routeId));
   const driver = drivers.find((d) => d.id === bus?.driverId);
   const conductor = conductors.find((c) => c.id === bus?.conductorId);
@@ -164,7 +148,6 @@ export function ParentPortal({
       ? distanceMeters(busLat, busLng, referenceLat, referenceLng)
       : null;
   const etaMin = distM !== null ? estimateEtaMinutes(distM, speed) : null;
-  const farFromDemoStop = distM !== null && !parentPin && isRealGps && distM > 50_000;
 
   const childAttendance = attendance
     .filter((a) => a.studentId === child.id)
@@ -216,8 +199,6 @@ export function ParentPortal({
       : freshness === 'live'
       ? { label: 'LIVE REAL MOBILE GPS', cls: 'bg-emerald-100 text-emerald-800 border-emerald-300' }
       : { label: `REAL GPS · ${freshness.toUpperCase()}`, cls: 'bg-amber-100 text-amber-900 border-amber-300' }
-    : livePkt?.gpsSource === 'simulated'
-    ? { label: 'SIMULATED · TEST DATA', cls: 'bg-amber-100 text-amber-900 border-amber-300' }
     : { label: 'WAITING FOR DRIVER GPS', cls: 'bg-slate-100 text-slate-700 border-slate-200' };
 
   return (
@@ -236,10 +217,8 @@ export function ParentPortal({
           </span>
           <span>
             {isRealGps
-              ? `Live coordinates backend server se aa rahe hain (${livePkt?.deviceLabel || 'Driver Mobile'}).`
-              : demoMode
-              ? 'Demo students/buses synthetic TEST DATA hain. Phone 1 par Driver role kholkar "Start Real Mobile GPS" dabayein.'
-              : 'Waiting for live bus GPS signal.'}
+              ? `Live coordinates streaming from backend server (${livePkt?.deviceLabel || 'Driver Mobile'}).`
+              : 'Waiting for the assigned driver to start live GPS tracking.'}
           </span>
         </div>
         <div className="flex items-center gap-2">
@@ -286,7 +265,7 @@ export function ParentPortal({
         </div>
       )}
 
-      {/* Multi-Child Selector & Demo Bus Switcher */}
+      {/* Multi-Child Selector */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <div className="flex items-center gap-2 text-xs text-slate-500">
@@ -302,29 +281,12 @@ export function ParentPortal({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {demoMode && (
-            <select
-              value={targetBusId}
-              onChange={(e) => setOverrideBusId(e.target.value)}
-              aria-label="Select demo bus to track"
-              className="px-3 py-2 text-xs font-semibold border border-slate-200 rounded-lg bg-white text-slate-800 min-h-[38px]"
-            >
-              {buses.map((b) => (
-                <option key={b.id} value={b.id}>
-                  Track {b.busNumber}
-                </option>
-              ))}
-            </select>
-          )}
           <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
             {childrenList.map((c) => (
               <button
                 key={c.id}
                 type="button"
-                onClick={() => {
-                  setSelectedChildId(c.id);
-                  setOverrideBusId('');
-                }}
+                onClick={() => setSelectedChildId(c.id)}
                 className={`px-3 py-2 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 min-h-[38px] ${
                   c.id === child.id
                     ? 'bg-white text-slate-900 shadow-xs'
@@ -392,47 +354,41 @@ export function ParentPortal({
         </div>
       </div>
 
-      {/* Helpful Two-Phone Real-World Testing Pin Action */}
-      {demoMode && (
-        <div className="bg-white border border-slate-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
-          <div className="text-slate-700">
-            {farFromDemoStop ? (
-              <span>
-                <strong>Tip:</strong> Driver phone sample Delhi stop se door hai. Exact distance/ETA dekhne ke liye apni current phone location ko pickup pin set karein.
-              </span>
-            ) : parentPin ? (
-              <span className="text-emerald-800 font-medium">
-                Your phone location ({parentPin.lat.toFixed(5)}, {parentPin.lng.toFixed(5)}) is set as the live distance/ETA pin.
-              </span>
-            ) : (
-              <span>
-                2-phone field test: Apne phone ko pickup pin banakar real distance (m) aur ETA live measure karein.
-              </span>
-            )}
-            {pinError && <span className="ml-2 text-red-700 font-medium">{pinError}</span>}
-          </div>
-          <div className="flex items-center gap-2">
-            {parentPin && (
-              <button
-                type="button"
-                onClick={() => setParentPin(null)}
-                className="px-2.5 py-1.5 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50 cursor-pointer"
-              >
-                Use Demo Stop
-              </button>
-            )}
+      {/* Optional Live Distance/ETA Reference Pin */}
+      <div className="bg-white border border-slate-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div className="text-slate-700">
+          {parentPin ? (
+            <span className="text-emerald-800 font-medium">
+              Your location ({parentPin.lat.toFixed(5)}, {parentPin.lng.toFixed(5)}) is set as the live distance/ETA pin.
+            </span>
+          ) : (
+            <span>
+              Measure live distance and ETA from your current device location to the bus.
+            </span>
+          )}
+          {pinError && <span className="ml-2 text-red-700 font-medium">{pinError}</span>}
+        </div>
+        <div className="flex items-center gap-2">
+          {parentPin && (
             <button
               type="button"
-              disabled={locatingParent}
-              onClick={handleUseMyPhonePin}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1D4ED8] text-white font-semibold hover:bg-[#1E40AF] disabled:opacity-50 cursor-pointer"
+              onClick={() => setParentPin(null)}
+              className="px-2.5 py-1.5 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50 cursor-pointer"
             >
-              <LocateFixed className="w-3.5 h-3.5" />
-              {locatingParent ? 'Locating...' : parentPin ? 'Update My Pin' : 'Use My Phone as Pin'}
+              Use Assigned Stop
             </button>
-          </div>
+          )}
+          <button
+            type="button"
+            disabled={locatingParent}
+            onClick={handleUseMyPhonePin}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1D4ED8] text-white font-semibold hover:bg-[#1E40AF] disabled:opacity-50 cursor-pointer"
+          >
+            <LocateFixed className="w-3.5 h-3.5" />
+            {locatingParent ? 'Locating...' : parentPin ? 'Update My Pin' : 'Use My Location'}
+          </button>
         </div>
-      )}
+      </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Map + Coordinates + Crew */}
@@ -469,7 +425,7 @@ export function ParentPortal({
             <div>
               <div className="text-[11px] text-slate-500">GPS Source</div>
               <div className="font-semibold text-slate-900 mt-0.5">
-                {isRealGps ? 'Real Mobile GPS' : livePkt?.gpsSource === 'simulated' ? 'Simulated TEST' : 'Stored Demo'}
+                {isRealGps ? 'Real Mobile GPS' : 'Awaiting GPS'}
               </div>
             </div>
             <div>

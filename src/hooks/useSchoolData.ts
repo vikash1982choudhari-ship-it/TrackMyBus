@@ -4,6 +4,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
   getDocs,
   limit,
   onSnapshot,
@@ -15,7 +16,7 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, INITIAL_ADMIN_EMAIL, OperationType } from '../lib/firebase.ts';
-import { DEFAULT_SCHOOL_ID, generateOpaqueQrToken } from '../lib/seedData.ts';
+import { generateOpaqueQrToken } from '../lib/seedData.ts';
 import type {
   AlertSeverity,
   AlertType,
@@ -50,7 +51,8 @@ export interface ScanValidationResult {
   studentName?: string;
 }
 
-export function useSchoolData(user: User | null, authReady: boolean) {
+export function useSchoolData(user: User | null, authReady: boolean, schoolId?: string) {
+  const activeSchoolId = schoolId && schoolId !== 'platform' ? schoolId : 'school_primary';
   const [role, setRole] = useState<UserRole>('parent');
   const [isAdminUser, setIsAdminUser] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -77,7 +79,7 @@ export function useSchoolData(user: User | null, authReady: boolean) {
   const uid = user?.uid ?? null;
   const email = user?.email ?? '';
 
-  // Resolve user role cleanly
+  // Resolve user role authoritatively without overwriting staff profiles
   useEffect(() => {
     if (!authReady) return;
     if (!uid) {
@@ -87,30 +89,47 @@ export function useSchoolData(user: User | null, authReady: boolean) {
       return;
     }
 
-    const adminEmailMatch = user?.emailVerified && email === INITIAL_ADMIN_EMAIL;
+    let cancelled = false;
+    const adminEmailMatch = Boolean(user?.emailVerified && email === INITIAL_ADMIN_EMAIL);
     if (adminEmailMatch) {
       setIsAdminUser(true);
       setRole('admin');
-    } else {
-      setIsAdminUser(false);
-      // Fallback: check /users/{uid} role doc
-      setDoc(
-        doc(db, 'users', uid),
-        {
-          uid,
-          displayName: user?.displayName || email.split('@')[0] || 'Parent User',
-          role: 'parent',
-          schoolId: DEFAULT_SCHOOL_ID,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        },
-        { merge: true }
-      ).catch(() => {
-        // doc may already exist with a staff role; ignore immutable conflict
-      });
-      setRole('parent');
+      return;
     }
-  }, [authReady, uid, email, user?.emailVerified, user?.displayName]);
+
+    getDoc(doc(db, 'users', uid))
+      .then((snap) => {
+        if (cancelled) return;
+        if (snap.exists()) {
+          const data = snap.data() as { role?: UserRole };
+          const fetchedRole: UserRole = data.role || 'parent';
+          setRole(fetchedRole);
+          setIsAdminUser(fetchedRole === 'admin' || fetchedRole === 'principal' || fetchedRole === 'super_admin');
+        } else {
+          setIsAdminUser(false);
+          setRole('parent');
+          void setDoc(doc(db, 'users', uid), {
+            uid,
+            displayName: user?.displayName || email.split('@')[0] || 'Parent User',
+            role: 'parent',
+            schoolId: activeSchoolId,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }).catch(() => {
+            // Non-fatal if doc already exists or verification pending
+          });
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setIsAdminUser(false);
+        setRole('parent');
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, uid, email, user?.emailVerified, user?.displayName, activeSchoolId]);
 
   // One-time load for reference collections & live listeners for real-time operational data
   useEffect(() => {
@@ -123,12 +142,12 @@ export function useSchoolData(user: User | null, authReady: boolean) {
     const loadReference = async () => {
       try {
         const [schoolsSnap, settingsSnap, stopsSnap, routesSnap, driversSnap, conductorsSnap] = await Promise.all([
-          getDocs(query(collection(db, 'schools'), limit(5))),
+          getDocs(query(collection(db, 'schools'), where('schoolId', '==', activeSchoolId), limit(1))),
           getDocs(query(collection(db, 'settings'), limit(5))),
-          getDocs(query(collection(db, 'stops'), limit(100))),
-          getDocs(query(collection(db, 'routes'), limit(50))),
-          getDocs(query(collection(db, 'drivers'), limit(50))),
-          getDocs(query(collection(db, 'conductors'), limit(50))),
+          getDocs(query(collection(db, 'stops'), where('schoolId', '==', activeSchoolId), limit(100))),
+          getDocs(query(collection(db, 'routes'), where('schoolId', '==', activeSchoolId), limit(50))),
+          getDocs(query(collection(db, 'drivers'), where('schoolId', '==', activeSchoolId), limit(50))),
+          getDocs(query(collection(db, 'conductors'), where('schoolId', '==', activeSchoolId), limit(50))),
         ]);
         if (!schoolsSnap.empty) {
           setSchool({ id: schoolsSnap.docs[0].id, ...(schoolsSnap.docs[0].data() as Omit<School, 'id'>) });
@@ -143,10 +162,10 @@ export function useSchoolData(user: User | null, authReady: boolean) {
 
         if (isAdminUser) {
           const [parentsSnap, staffSnap, qrSnap, assignSnap] = await Promise.all([
-            getDocs(query(collection(db, 'parents'), limit(100))),
-            getDocs(query(collection(db, 'school_staff'), limit(50))),
-            getDocs(query(collection(db, 'qr_tokens'), limit(150))),
-            getDocs(query(collection(db, 'student_assignments'), limit(100))),
+            getDocs(query(collection(db, 'parents'), where('schoolId', '==', activeSchoolId), limit(100))),
+            getDocs(query(collection(db, 'school_staff'), where('schoolId', '==', activeSchoolId), limit(50))),
+            getDocs(query(collection(db, 'qr_tokens'), where('schoolId', '==', activeSchoolId), limit(150))),
+            getDocs(query(collection(db, 'student_assignments'), where('schoolId', '==', activeSchoolId), limit(100))),
           ]);
           setParents(parentsSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Parent, 'id'>) })));
           setStaff(staffSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<SchoolStaff, 'id'>) })));
@@ -165,8 +184,7 @@ export function useSchoolData(user: User | null, authReady: boolean) {
 
     loadReference();
 
-    // Live listeners (strictly bounded and role-scoped)
-    // Live map provider settings sync (so Admin switches apply immediately across all portals)
+    // Live listeners (strictly bounded, school-isolated, and role-scoped)
     unsubs.push(
       onSnapshot(
         query(collection(db, 'settings'), limit(5)),
@@ -181,7 +199,7 @@ export function useSchoolData(user: User | null, authReady: boolean) {
 
     unsubs.push(
       onSnapshot(
-        query(collection(db, 'buses'), limit(50)),
+        query(collection(db, 'buses'), where('schoolId', '==', activeSchoolId), limit(50)),
         (snap) => setBuses(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Bus, 'id'>) }))),
         (err) => console.warn('Buses listener:', err.message)
       )
@@ -189,15 +207,17 @@ export function useSchoolData(user: User | null, authReady: boolean) {
 
     unsubs.push(
       onSnapshot(
-        query(collection(db, 'trips'), limit(60)),
+        query(collection(db, 'trips'), where('schoolId', '==', activeSchoolId), limit(60)),
         (snap) => setTrips(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Trip, 'id'>) }))),
         (err) => console.warn('Trips listener:', err.message)
       )
     );
 
-    // Strictly isolated student query for non-admin parents!
-    const studentQuery = isAdminUser
-      ? query(collection(db, 'students'), limit(150))
+    // Strictly isolated student query for non-admin parents
+    const isSchoolStaffRole =
+      isAdminUser || role === 'teacher' || role === 'driver' || role === 'conductor' || role === 'school_staff';
+    const studentQuery = isSchoolStaffRole
+      ? query(collection(db, 'students'), where('schoolId', '==', activeSchoolId), limit(150))
       : query(collection(db, 'students'), where('parentUids', 'array-contains', uid), limit(15));
     unsubs.push(
       onSnapshot(
@@ -207,9 +227,9 @@ export function useSchoolData(user: User | null, authReady: boolean) {
       )
     );
 
-    // Strictly isolated attendance query for parents!
-    const attendanceQuery = isAdminUser
-      ? query(collection(db, 'attendance_events'), limit(150))
+    // Strictly isolated attendance query for parents
+    const attendanceQuery = isSchoolStaffRole
+      ? query(collection(db, 'attendance_events'), where('schoolId', '==', activeSchoolId), limit(150))
       : query(collection(db, 'attendance_events'), where('parentUids', 'array-contains', uid), limit(60));
     unsubs.push(
       onSnapshot(
@@ -219,9 +239,9 @@ export function useSchoolData(user: User | null, authReady: boolean) {
       )
     );
 
-    // Strictly isolated notifications query for parents!
-    const notifQuery = isAdminUser
-      ? query(collection(db, 'notifications'), limit(100))
+    // Strictly isolated notifications query for parents
+    const notifQuery = isSchoolStaffRole
+      ? query(collection(db, 'notifications'), where('schoolId', '==', activeSchoolId), limit(100))
       : query(collection(db, 'notifications'), where('parentUids', 'array-contains', uid), limit(40));
     unsubs.push(
       onSnapshot(
@@ -234,14 +254,14 @@ export function useSchoolData(user: User | null, authReady: boolean) {
     if (isAdminUser) {
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'emergency_alerts'), limit(80)),
+          query(collection(db, 'emergency_alerts'), where('schoolId', '==', activeSchoolId), limit(80)),
           (snap) => setAlerts(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<EmergencyAlert, 'id'>) }))),
           (err) => console.warn('Alerts listener:', err.message)
         )
       );
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'audit_logs'), limit(100)),
+          query(collection(db, 'audit_logs'), where('schoolId', '==', activeSchoolId), limit(100)),
           (snap) => setAuditLogs(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<AuditLog, 'id'>) }))),
           (err) => console.warn('Audit listener:', err.message)
         )
@@ -249,17 +269,17 @@ export function useSchoolData(user: User | null, authReady: boolean) {
     }
 
     return () => unsubs.forEach((u) => u());
-  }, [authReady, uid, isAdminUser]);
+  }, [authReady, uid, isAdminUser, role, activeSchoolId]);
 
   const refreshReferenceData = useCallback(async () => {
     if (!uid) return;
     const [schoolsSnap, settingsSnap, stopsSnap, routesSnap, driversSnap, conductorsSnap] = await Promise.all([
-      getDocs(query(collection(db, 'schools'), limit(5))),
+      getDocs(query(collection(db, 'schools'), where('schoolId', '==', activeSchoolId), limit(1))),
       getDocs(query(collection(db, 'settings'), limit(5))),
-      getDocs(query(collection(db, 'stops'), limit(100))),
-      getDocs(query(collection(db, 'routes'), limit(50))),
-      getDocs(query(collection(db, 'drivers'), limit(50))),
-      getDocs(query(collection(db, 'conductors'), limit(50))),
+      getDocs(query(collection(db, 'stops'), where('schoolId', '==', activeSchoolId), limit(100))),
+      getDocs(query(collection(db, 'routes'), where('schoolId', '==', activeSchoolId), limit(50))),
+      getDocs(query(collection(db, 'drivers'), where('schoolId', '==', activeSchoolId), limit(50))),
+      getDocs(query(collection(db, 'conductors'), where('schoolId', '==', activeSchoolId), limit(50))),
     ]);
     if (!schoolsSnap.empty) {
       setSchool({ id: schoolsSnap.docs[0].id, ...(schoolsSnap.docs[0].data() as Omit<School, 'id'>) });
@@ -273,17 +293,17 @@ export function useSchoolData(user: User | null, authReady: boolean) {
     setConductors(conductorsSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Conductor, 'id'>) })));
     if (isAdminUser) {
       const [parentsSnap, staffSnap, qrSnap, assignSnap] = await Promise.all([
-        getDocs(query(collection(db, 'parents'), limit(100))),
-        getDocs(query(collection(db, 'school_staff'), limit(50))),
-        getDocs(query(collection(db, 'qr_tokens'), limit(150))),
-        getDocs(query(collection(db, 'student_assignments'), limit(100))),
+        getDocs(query(collection(db, 'parents'), where('schoolId', '==', activeSchoolId), limit(100))),
+        getDocs(query(collection(db, 'school_staff'), where('schoolId', '==', activeSchoolId), limit(50))),
+        getDocs(query(collection(db, 'qr_tokens'), where('schoolId', '==', activeSchoolId), limit(150))),
+        getDocs(query(collection(db, 'student_assignments'), where('schoolId', '==', activeSchoolId), limit(100))),
       ]);
       setParents(parentsSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Parent, 'id'>) })));
       setStaff(staffSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<SchoolStaff, 'id'>) })));
       setQrTokens(qrSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<QrToken, 'id'>) })));
       setStudentAssignments(assignSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<StudentAssignment, 'id'>) })));
     }
-  }, [uid, isAdminUser]);
+  }, [uid, isAdminUser, activeSchoolId]);
 
   const writeAudit = useCallback(
     async (action: string, entityType: string, entityId: string, summary: string, actorRole?: string) => {
@@ -291,7 +311,7 @@ export function useSchoolData(user: User | null, authReady: boolean) {
       try {
         const logId = `log_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
         await setDoc(doc(db, 'audit_logs', logId), {
-          schoolId: DEFAULT_SCHOOL_ID,
+          schoolId: activeSchoolId,
           actorUid: uid,
           actorEmail: email,
           actorRole: actorRole || role,
@@ -322,7 +342,7 @@ export function useSchoolData(user: User | null, authReady: boolean) {
       try {
         const id = `ntf_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
         await setDoc(doc(db, 'notifications', id), {
-          schoolId: DEFAULT_SCHOOL_ID,
+          schoolId: activeSchoolId,
           type: params.type,
           title: params.title.slice(0, 138),
           message: params.message.slice(0, 395),
@@ -358,7 +378,7 @@ export function useSchoolData(user: User | null, authReady: boolean) {
       const id = `alt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       try {
         await setDoc(doc(db, 'emergency_alerts', id), {
-          schoolId: DEFAULT_SCHOOL_ID,
+          schoolId: activeSchoolId,
           type: params.type,
           severity: params.severity,
           ...(params.busId ? { busId: params.busId } : {}),
@@ -422,7 +442,7 @@ export function useSchoolData(user: User | null, authReady: boolean) {
       const ts = serverTimestamp();
 
       batch.set(doc(db, 'students', studentId), {
-        schoolId: DEFAULT_SCHOOL_ID,
+        schoolId: activeSchoolId,
         admissionNo: input.admissionNo.trim(),
         fullName: input.fullName.trim(),
         grade: input.grade.trim(),
@@ -444,7 +464,7 @@ export function useSchoolData(user: User | null, authReady: boolean) {
       });
 
       batch.set(doc(db, 'qr_tokens', tokenId), {
-        schoolId: DEFAULT_SCHOOL_ID,
+        schoolId: activeSchoolId,
         tokenCode,
         studentId,
         busId: input.busId,
@@ -485,7 +505,7 @@ export function useSchoolData(user: User | null, authReady: boolean) {
       const ts = serverTimestamp();
 
       batch.set(doc(db, 'student_assignments', assignId), {
-        schoolId: DEFAULT_SCHOOL_ID,
+        schoolId: activeSchoolId,
         studentId: student.id,
         studentName: student.fullName,
         previousBusId: student.busId,
@@ -542,6 +562,47 @@ export function useSchoolData(user: User | null, authReady: boolean) {
     [uid, buses, stops, createNotification, writeAudit, refreshReferenceData]
   );
 
+  const updateStudent = useCallback(
+    async (studentId: string, patch: Partial<Student>) => {
+      if (!uid) return;
+      const existing = students.find((s) => s.id === studentId);
+      const nextPayload: Record<string, unknown> = {
+        updatedAt: serverTimestamp(),
+      };
+      if (patch.fullName !== undefined) nextPayload.fullName = patch.fullName.trim();
+      if (patch.admissionNo !== undefined) nextPayload.admissionNo = patch.admissionNo.trim();
+      if (patch.grade !== undefined) nextPayload.grade = patch.grade.trim();
+      if (patch.section !== undefined) nextPayload.section = patch.section.trim();
+      if (patch.status !== undefined) nextPayload.status = patch.status;
+
+      let parentRelinked = false;
+      if (patch.parentId !== undefined && patch.parentId !== existing?.parentId) {
+        const nextParent = parents.find((p) => p.id === patch.parentId);
+        nextPayload.parentId = patch.parentId;
+        nextPayload.parentName = nextParent?.fullName || '';
+        nextPayload.parentPhone = nextParent?.phone || '';
+        nextPayload.parentUids = nextParent?.uid ? [nextParent.uid] : [];
+        parentRelinked = true;
+      }
+
+      try {
+        await updateDoc(doc(db, 'students', studentId), nextPayload);
+        await writeAudit(
+          parentRelinked ? 'student_parent_relinked' : 'student_updated',
+          'student',
+          studentId,
+          parentRelinked
+            ? `Re-linked student ${patch.fullName || existing?.fullName || studentId} to parent ${String(nextPayload.parentName || patch.parentId || '')}.`
+            : `Updated student details for ${patch.fullName || existing?.fullName || studentId}.`
+        );
+        await refreshReferenceData();
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, `students/${studentId}`);
+      }
+    },
+    [uid, students, parents, writeAudit, refreshReferenceData]
+  );
+
   const deleteStudent = useCallback(
     async (student: Student) => {
       try {
@@ -570,7 +631,7 @@ export function useSchoolData(user: User | null, authReady: boolean) {
         });
       }
       batch.set(doc(db, 'qr_tokens', newTokenId), {
-        schoolId: DEFAULT_SCHOOL_ID,
+        schoolId: activeSchoolId,
         tokenCode: newCode,
         studentId: student.id,
         busId: student.busId,
@@ -710,7 +771,7 @@ export function useSchoolData(user: User | null, authReady: boolean) {
 
       try {
         await setDoc(doc(db, 'attendance_events', eventId), {
-          schoolId: DEFAULT_SCHOOL_ID,
+          schoolId: activeSchoolId,
           tripId: params.tripId,
           studentId: student.id,
           studentName: student.fullName,
@@ -798,7 +859,7 @@ export function useSchoolData(user: User | null, authReady: boolean) {
     async (input: { fullName: string; phone: string; email?: string; address?: string }) => {
       const id = `par_${Date.now().toString(36)}`;
       await setDoc(doc(db, 'parents', id), {
-        schoolId: DEFAULT_SCHOOL_ID,
+        schoolId: activeSchoolId,
         fullName: input.fullName.trim(),
         phone: input.phone.trim(),
         email: (input.email || '').trim(),
@@ -817,7 +878,7 @@ export function useSchoolData(user: User | null, authReady: boolean) {
     async (input: { busNumber: string; registrationNo: string; capacity: number; model?: string; routeId?: string; driverId?: string; conductorId?: string }) => {
       const id = `bus_${Date.now().toString(36)}`;
       await setDoc(doc(db, 'buses', id), {
-        schoolId: DEFAULT_SCHOOL_ID,
+        schoolId: activeSchoolId,
         busNumber: input.busNumber.trim().toUpperCase(),
         registrationNo: input.registrationNo.trim().toUpperCase(),
         capacity: Number(input.capacity),
@@ -838,7 +899,7 @@ export function useSchoolData(user: User | null, authReady: boolean) {
     async (input: { code: string; name: string; landmark?: string; lat: number; lng: number; scheduledMorningTime?: string; scheduledAfternoonTime?: string }) => {
       const id = `stop_${Date.now().toString(36)}`;
       await setDoc(doc(db, 'stops', id), {
-        schoolId: DEFAULT_SCHOOL_ID,
+        schoolId: activeSchoolId,
         code: input.code.trim().toUpperCase(),
         name: input.name.trim(),
         landmark: (input.landmark || '').trim(),
@@ -859,7 +920,7 @@ export function useSchoolData(user: User | null, authReady: boolean) {
     async (input: { code: string; name: string; shift: 'morning' | 'afternoon' | 'both'; stopIds: string[]; distanceKm?: number; estimatedMinutes?: number }) => {
       const id = `route_${Date.now().toString(36)}`;
       await setDoc(doc(db, 'routes', id), {
-        schoolId: DEFAULT_SCHOOL_ID,
+        schoolId: activeSchoolId,
         code: input.code.trim().toUpperCase(),
         name: input.name.trim(),
         shift: input.shift,
@@ -881,7 +942,7 @@ export function useSchoolData(user: User | null, authReady: boolean) {
       const colName = kind === 'driver' ? 'drivers' : kind === 'conductor' ? 'conductors' : 'school_staff';
       const id = `${kind.slice(0, 3)}_${Date.now().toString(36)}`;
       await setDoc(doc(db, colName, id), {
-        schoolId: DEFAULT_SCHOOL_ID,
+        schoolId: activeSchoolId,
         ...data,
         status: 'active',
         createdAt: serverTimestamp(),
@@ -908,7 +969,7 @@ export function useSchoolData(user: User | null, authReady: boolean) {
       }
       const id = `trip_${Date.now().toString(36)}`;
       await setDoc(doc(db, 'trips', id), {
-        schoolId: DEFAULT_SCHOOL_ID,
+        schoolId: activeSchoolId,
         ...input,
         status: 'scheduled',
         currentStopIndex: 0,
@@ -998,6 +1059,7 @@ export function useSchoolData(user: User | null, authReady: boolean) {
     createAlert,
     updateAlertStatus,
     addStudent,
+    updateStudent,
     reassignStudentBus,
     deleteStudent,
     regenerateQrToken,

@@ -31,5 +31,7 @@ services:
         sync: false # Optional server-side secret only
       - key: ADMIN_BOOTSTRAP_PASSCODE
         sync: false # Optional server-side secret only
-      - key: SUPER_ADMIN_PASSCODE
-        sync: false # Optional server-side secret only
+      - key: SUPER_ADMIN_USER_ID
+        sync: false # Set your own Super Admin User ID (server-side secret only)
+      - key: SUPER_ADMIN_PASSWORD
+        sync: false # Set your own Super Admin Password (server-side secret only)

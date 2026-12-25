@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { apiUrl, getWebSocketUrl } from '../config/runtime.ts';
-import type { DriverGpsState, GpsSourceType, LiveGpsPacket, UserRole } from '../types/models.ts';
+import { apiUrl, getApiCredentialsMode, getWebSocketUrl } from '../config/runtime.ts';
+import { getAccessToken } from '../lib/authClient.ts';
+import type { DriverGpsState, LiveGpsPacket, UserRole } from '../types/models.ts';
 
 export interface SocketEventNotice {
   type: 'trip:status' | 'attendance:event' | 'alert:emergency' | 'notification:new' | 'map:provider_changed';
@@ -21,13 +22,11 @@ export interface SendGpsPayload extends Omit<LiveGpsPacket, 'updatedAt'> {
 }
 
 interface UseLiveSocketOptions {
-  demoMode?: boolean;
-  demoSchoolId?: string;
   schoolId?: string;
 }
 
-const PENDING_QUEUE_STORAGE_KEY = 'tmb_pending_demo_gps_v1';
-const MAX_QUEUED_FIXES = 10;
+const PENDING_QUEUE_STORAGE_KEY = 'tmb_pending_gps_v1';
+const MAX_QUEUED_FIXES = 20;
 
 function readPersistedQueue(): SendGpsPayload[] {
   if (typeof window === 'undefined') return [];
@@ -57,21 +56,32 @@ function writePersistedQueue(items: SendGpsPayload[]) {
   }
 }
 
+function buildAuthHeaders(extra: Record<string, string> = {}): HeadersInit {
+  const headers: Record<string, string> = {
+    'X-Requested-With': 'TrackMyBus',
+    ...extra,
+  };
+  const token = getAccessToken();
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  return headers;
+}
+
 export function useLiveSocket(
   role: UserRole,
   busIds: string[],
   enabled: boolean,
   options: UseLiveSocketOptions = {}
 ) {
-  const { demoMode = false, demoSchoolId = 'demo_sch_vda_01', schoolId } = options;
-  const activeSchoolId = demoMode ? (schoolId || demoSchoolId) : schoolId;
+  const { schoolId } = options;
 
   const wsRef = useRef<WebSocket | null>(null);
   const sseRef = useRef<EventSource | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
   const retryTimerRef = useRef<number | null>(null);
   const flushingRef = useRef<boolean>(false);
-  const queueRef = useRef<SendGpsPayload[]>(demoMode ? readPersistedQueue() : []);
+  const queueRef = useRef<SendGpsPayload[]>(readPersistedQueue());
 
   const [wsConnected, setWsConnected] = useState(false);
   const [sseConnected, setSseConnected] = useState(false);
@@ -120,7 +130,6 @@ export function useLiveSocket(
   );
 
   const enqueueFix = useCallback((payload: SendGpsPayload) => {
-    // Keep latest fixes ordered by timestamp, capped at MAX_QUEUED_FIXES
     const next = [...queueRef.current, payload].slice(-MAX_QUEUED_FIXES);
     queueRef.current = next;
     writePersistedQueue(next);
@@ -154,18 +163,26 @@ export function useLiveSocket(
     };
   }, []);
 
-  // Reliable HTTP POST helper for Demo Mode (authoritative server sync across devices)
-  const postDemoGpsToServer = useCallback(
+  // Authenticated HTTP POST to backend GPS relay (strictly real device_gps only)
+  const postGpsToServer = useCallback(
     async (payload: SendGpsPayload): Promise<{ ok: boolean; status: number | null; error?: string }> => {
+      const targetSchoolId = payload.schoolId || schoolId;
+      if (!targetSchoolId || targetSchoolId === 'platform') {
+        const msg = 'School context is required before syncing live GPS.';
+        setLastSendError(msg);
+        return { ok: false, status: null, error: msg };
+      }
+
       const controller = new AbortController();
       const timeoutId = window.setTimeout(() => controller.abort(), 8000);
       try {
-        const res = await fetch(apiUrl('/api/demo-gps/update'), {
+        const res = await fetch(apiUrl('/api/gps/update'), {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+          credentials: getApiCredentialsMode(),
           signal: controller.signal,
           body: JSON.stringify({
-            schoolId: payload.schoolId || demoSchoolId,
+            schoolId: targetSchoolId,
             busId: payload.busId,
             tripId: payload.tripId,
             routeId: payload.routeId,
@@ -175,7 +192,7 @@ export function useLiveSocket(
             speedKmh: payload.speedKmh ?? 0,
             heading: payload.heading ?? 0,
             status: payload.status || 'in_progress',
-            gpsSource: payload.gpsSource || 'device_gps',
+            gpsSource: 'device_gps',
             driverState: payload.driverState || 'active',
             deviceLabel: payload.deviceLabel,
             recordedAt: payload.recordedAt || new Date().toISOString(),
@@ -189,7 +206,7 @@ export function useLiveSocket(
           const errData = (await res.json().catch(() => ({}))) as { error?: string };
           const msg =
             res.status === 502 || res.status === 503 || res.status === 504
-              ? `Server temporary unavailable (HTTP ${res.status}). GPS locally queued — auto-retrying...`
+              ? `Server temporarily unavailable (HTTP ${res.status}). GPS locally queued — auto-retrying...`
               : errData.error || `Server rejected GPS update (HTTP ${res.status}).`;
           setLastSendError(msg);
           setPollingOk(false);
@@ -228,12 +245,12 @@ export function useLiveSocket(
         return { ok: false, status: null, error: msg };
       }
     },
-    [demoSchoolId, mergePacket]
+    [schoolId, mergePacket]
   );
 
-  // Flush queued GPS updates (preserves chronological trail order when server recovers)
+  // Flush queued GPS updates chronologically once server recovers
   const flushQueue = useCallback(async () => {
-    if (!demoMode || flushingRef.current || queueRef.current.length === 0) return;
+    if (!enabled || flushingRef.current || queueRef.current.length === 0) return;
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       setServerSyncState('offline');
       return;
@@ -244,9 +261,8 @@ export function useLiveSocket(
     try {
       const pending = [...queueRef.current];
       for (let i = 0; i < pending.length; i++) {
-        const res = await postDemoGpsToServer(pending[i]);
+        const res = await postGpsToServer(pending[i]);
         if (!res.ok) {
-          // Keep remaining unsent points in queue and schedule retry
           const remaining = pending.slice(i);
           queueRef.current = remaining;
           writePersistedQueue(remaining);
@@ -259,11 +275,10 @@ export function useLiveSocket(
     } finally {
       flushingRef.current = false;
     }
-  }, [demoMode, postDemoGpsToServer, clearQueue]);
+  }, [enabled, postGpsToServer, clearQueue]);
 
-  // Exponential backoff auto-retry whenever queued fixes exist
   useEffect(() => {
-    if (!demoMode || !isOnline || queuedCount === 0) return;
+    if (!enabled || !isOnline || queuedCount === 0) return;
     const delayMs = Math.min(10_000, 2000 * Math.pow(1.6, Math.min(retryCount, 5)));
     if (retryTimerRef.current) window.clearTimeout(retryTimerRef.current);
     retryTimerRef.current = window.setTimeout(() => {
@@ -275,16 +290,33 @@ export function useLiveSocket(
         retryTimerRef.current = null;
       }
     };
-  }, [demoMode, isOnline, queuedCount, retryCount, flushQueue]);
+  }, [enabled, isOnline, queuedCount, retryCount, flushQueue]);
 
-  // Flush immediately when browser comes back online
   useEffect(() => {
-    if (isOnline && demoMode && queueRef.current.length > 0) {
+    if (isOnline && enabled && queueRef.current.length > 0) {
       void flushQueue();
     }
-  }, [isOnline, demoMode, flushQueue]);
+  }, [isOnline, enabled, flushQueue]);
 
-  // 1. WebSocket connection (primary ultra-low-latency channel)
+  const buildStateUrl = useCallback(() => {
+    const params = new URLSearchParams();
+    if (schoolId && schoolId !== 'platform') params.set('schoolId', schoolId);
+    if (role === 'parent' && busIdsKey) params.set('busIds', busIdsKey);
+    const qs = params.toString();
+    return apiUrl(`/api/gps/state${qs ? `?${qs}` : ''}`);
+  }, [schoolId, role, busIdsKey]);
+
+  const buildStreamUrl = useCallback(() => {
+    const params = new URLSearchParams();
+    if (schoolId && schoolId !== 'platform') params.set('schoolId', schoolId);
+    if (role === 'parent' && busIdsKey) params.set('busIds', busIdsKey);
+    const token = getAccessToken();
+    if (token) params.set('token', token);
+    const qs = params.toString();
+    return apiUrl(`/api/gps/stream${qs ? `?${qs}` : ''}`);
+  }, [schoolId, role, busIdsKey]);
+
+  // 1. WebSocket connection (primary real-time channel)
   const connectWs = useCallback(() => {
     if (!enabled) return;
     if (
@@ -310,11 +342,11 @@ export function useLiveSocket(
         JSON.stringify({
           type: 'subscribe',
           role,
-          schoolId: activeSchoolId,
+          schoolId,
           busIds: busIdsKey ? busIdsKey.split(',') : [],
         })
       );
-      if (demoMode && queueRef.current.length > 0) {
+      if (queueRef.current.length > 0) {
         void flushQueue();
       }
     };
@@ -359,7 +391,7 @@ export function useLiveSocket(
     socket.onerror = () => {
       socket.close();
     };
-  }, [enabled, role, activeSchoolId, busIdsKey, mergePacket, mergeSnapshot, demoMode, flushQueue]);
+  }, [enabled, role, schoolId, busIdsKey, mergePacket, mergeSnapshot, flushQueue]);
 
   useEffect(() => {
     connectWs();
@@ -379,24 +411,25 @@ export function useLiveSocket(
         JSON.stringify({
           type: 'subscribe',
           role,
-          schoolId: activeSchoolId,
+          schoolId,
           busIds: busIdsKey ? busIdsKey.split(',') : [],
         })
       );
     }
-  }, [role, activeSchoolId, busIdsKey]);
+  }, [role, schoolId, busIdsKey]);
 
-  // 2. Demo Mode initial authoritative state fetch + SSE fallback stream
+  // 2. Initial authenticated GPS state fetch + SSE fallback stream
   useEffect(() => {
-    if (!enabled || !demoMode) return;
+    if (!enabled) return;
     let cancelled = false;
 
     const fetchState = async () => {
       try {
-        const res = await fetch(
-          apiUrl(`/api/demo-gps/state?schoolId=${encodeURIComponent(demoSchoolId)}`),
-          { cache: 'no-store' }
-        );
+        const res = await fetch(buildStateUrl(), {
+          headers: buildAuthHeaders(),
+          credentials: getApiCredentialsMode(),
+          cache: 'no-store',
+        });
         if (!res.ok) {
           if (!cancelled) {
             setPollingOk(false);
@@ -418,9 +451,7 @@ export function useLiveSocket(
     void fetchState();
 
     if (typeof EventSource !== 'undefined') {
-      const es = new EventSource(
-        apiUrl(`/api/demo-gps/stream?schoolId=${encodeURIComponent(demoSchoolId)}`)
-      );
+      const es = new EventSource(buildStreamUrl(), { withCredentials: getApiCredentialsMode() === 'include' });
       sseRef.current = es;
 
       es.onopen = () => {
@@ -459,18 +490,19 @@ export function useLiveSocket(
       }
       setSseConnected(false);
     };
-  }, [enabled, demoMode, demoSchoolId, mergePacket, mergeSnapshot]);
+  }, [enabled, buildStateUrl, buildStreamUrl, mergePacket, mergeSnapshot]);
 
-  // 3. Lightweight HTTP polling fallback ONLY when both WS and SSE are down
+  // 3. Polling fallback only when both WS and SSE are disconnected
   useEffect(() => {
-    if (!enabled || !demoMode || wsConnected || sseConnected) return;
+    if (!enabled || wsConnected || sseConnected) return;
     let cancelled = false;
     const poll = async () => {
       try {
-        const res = await fetch(
-          apiUrl(`/api/demo-gps/state?schoolId=${encodeURIComponent(demoSchoolId)}`),
-          { cache: 'no-store' }
-        );
+        const res = await fetch(buildStateUrl(), {
+          headers: buildAuthHeaders(),
+          credentials: getApiCredentialsMode(),
+          cache: 'no-store',
+        });
         if (!res.ok) {
           if (!cancelled) {
             setPollingOk(false);
@@ -487,33 +519,30 @@ export function useLiveSocket(
         if (!cancelled) setPollingOk(false);
       }
     };
-    const timer = window.setInterval(poll, 2500);
+    const timer = window.setInterval(poll, 3500);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [enabled, demoMode, demoSchoolId, wsConnected, sseConnected, mergeSnapshot]);
+  }, [enabled, wsConnected, sseConnected, buildStateUrl, mergeSnapshot]);
 
   const sendGpsUpdate = useCallback(
     (packet: SendGpsPayload) => {
       const nowIso = new Date().toISOString();
       const fullPacket: SendGpsPayload = {
         ...packet,
-        schoolId: packet.schoolId || (demoMode ? demoSchoolId : undefined),
-        gpsSource: packet.gpsSource || 'device_gps',
+        schoolId: packet.schoolId || schoolId,
+        gpsSource: 'device_gps',
         driverState: packet.driverState || 'active',
         recordedAt: packet.recordedAt || nowIso,
         updatedAt: packet.updatedAt || nowIso,
       };
 
-      // Local driver map echo ONLY — NEVER updates lastConfirmedPostAt or serverSyncState!
+      // Local immediate feedback for the driver's own map
       setLiveBuses((prev) => {
         const prevBus = prev[fullPacket.busId];
         const resetTrail =
-          Boolean(packet.resetTrail) ||
-          !prevBus ||
-          prevBus.gpsSource !== fullPacket.gpsSource ||
-          prevBus.tripId !== fullPacket.tripId;
+          Boolean(packet.resetTrail) || !prevBus || prevBus.tripId !== fullPacket.tripId;
         const prevTrail = resetTrail ? [] : prevBus.trail || [];
         const nextTrail = [
           ...prevTrail,
@@ -524,43 +553,37 @@ export function useLiveSocket(
             speedKmh: fullPacket.speedKmh,
             heading: fullPacket.heading,
             recordedAt: fullPacket.recordedAt || nowIso,
-            gpsSource: fullPacket.gpsSource || 'device_gps',
+            gpsSource: 'device_gps' as const,
           },
-        ].slice(-120);
+        ].slice(-150);
         return {
           ...prev,
           [fullPacket.busId]: { ...fullPacket, updatedAt: fullPacket.updatedAt || nowIso, trail: nextTrail },
         };
       });
 
-      if (demoMode) {
-        if (!isOnline) {
-          enqueueFix(fullPacket);
-          setLastSendError('No internet connection — GPS fix queued locally.');
-          setServerSyncState('offline');
-          return;
-        }
-        // If already backing off queued items, append to preserve order
-        if (queueRef.current.length > 0) {
-          enqueueFix(fullPacket);
-          void flushQueue();
-          return;
-        }
-        setServerSyncState((prev) => (prev === 'connected' ? 'connected' : 'syncing'));
-        void postDemoGpsToServer(fullPacket).then((res) => {
-          if (!res.ok) {
-            enqueueFix(fullPacket);
-            setRetryCount((n) => n + 1);
-          }
-        });
+      if (!isOnline) {
+        enqueueFix(fullPacket);
+        setLastSendError('No internet connection — GPS fix queued locally.');
+        setServerSyncState('offline');
         return;
       }
 
-      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-        wsRef.current.send(JSON.stringify({ type: 'gps:update', ...fullPacket }));
+      if (queueRef.current.length > 0) {
+        enqueueFix(fullPacket);
+        void flushQueue();
+        return;
       }
+
+      setServerSyncState((prev) => (prev === 'connected' ? 'connected' : 'syncing'));
+      void postGpsToServer(fullPacket).then((res) => {
+        if (!res.ok) {
+          enqueueFix(fullPacket);
+          setRetryCount((n) => n + 1);
+        }
+      });
     },
-    [demoMode, demoSchoolId, isOnline, enqueueFix, flushQueue, postDemoGpsToServer]
+    [schoolId, isOnline, enqueueFix, flushQueue, postGpsToServer]
   );
 
   const reportDriverState = useCallback(
@@ -570,37 +593,36 @@ export function useLiveSocket(
         DriverGpsState,
         'stopped' | 'background' | 'permission_denied' | 'gps_off' | 'offline'
       >,
-      opts?: { status?: string; tripId?: string; gpsSource?: GpsSourceType }
+      opts?: { status?: string; tripId?: string }
     ) => {
-      if (!demoMode) return;
       try {
-        await fetch(apiUrl('/api/demo-gps/stop'), {
+        await fetch(apiUrl('/api/gps/stop'), {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+          credentials: getApiCredentialsMode(),
           body: JSON.stringify({
-            schoolId: demoSchoolId,
+            schoolId,
             busId,
             driverState,
             status: opts?.status,
             tripId: opts?.tripId,
-            gpsSource: opts?.gpsSource,
           }),
           keepalive: driverState === 'background',
         });
       } catch {
-        // Ignore transient network errors when tab is hiding
+        // Ignore transient errors during tab close
       }
     },
-    [demoMode, demoSchoolId]
+    [schoolId]
   );
 
   const refreshLiveState = useCallback(async () => {
-    if (!demoMode) return;
     try {
-      const res = await fetch(
-        apiUrl(`/api/demo-gps/state?schoolId=${encodeURIComponent(demoSchoolId)}`),
-        { cache: 'no-store' }
-      );
+      const res = await fetch(buildStateUrl(), {
+        headers: buildAuthHeaders(),
+        credentials: getApiCredentialsMode(),
+        cache: 'no-store',
+      });
       setLastHttpStatus(res.status);
       if (!res.ok) {
         setPollingOk(false);
@@ -618,16 +640,15 @@ export function useLiveSocket(
       setPollingOk(false);
       setServerSyncState(navigator.onLine ? 'error' : 'offline');
     }
-  }, [demoMode, demoSchoolId, mergeSnapshot]);
+  }, [buildStateUrl, mergeSnapshot]);
 
   const retryQueuedSync = useCallback(async () => {
-    if (!demoMode) return;
     if (queueRef.current.length > 0) {
       await flushQueue();
     } else {
       await refreshLiveState();
     }
-  }, [demoMode, flushQueue, refreshLiveState]);
+  }, [flushQueue, refreshLiveState]);
 
   const broadcastEvent = useCallback(
     (evt: Omit<SocketEventNotice, 'timestamp'> & { payload?: Record<string, unknown> }) => {
@@ -638,7 +659,6 @@ export function useLiveSocket(
     []
   );
 
-  // Honest transport status: NEVER claim connected if recent server POST failed with HTTP error!
   const hasActiveSendError = serverSyncState === 'error' || serverSyncState === 'retrying';
   const transportMode: LiveTransportMode = !isOnline
     ? 'offline'

@@ -65,7 +65,7 @@
         "uid": { "type": "string", "maxLength": 128 },
         "userId": { "type": "string", "maxLength": 40 },
         "displayName": { "type": "string", "maxLength": 120 },
-        "role": { "type": "string", "enum": ["principal", "admin", "driver", "conductor", "school_staff", "parent"] },
+        "role": { "type": "string", "enum": ["principal", "admin", "teacher", "driver", "conductor", "school_staff", "parent"] },
         "status": { "type": "string", "enum": ["active", "suspended"] },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -122,9 +122,12 @@
       "type": "object",
       "properties": {
         "uid": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 40 },
         "displayName": { "type": "string", "maxLength": 120 },
-        "role": { "type": "string", "enum": ["super_admin", "principal", "admin", "driver", "conductor", "school_staff", "parent"] },
+        "role": { "type": "string", "enum": ["super_admin", "principal", "admin", "teacher", "driver", "conductor", "school_staff", "parent"] },
         "schoolId": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["active", "suspended"] },
+        "permissions": { "type": "array", "description": "Authoritative role permissions (bounded string list, no credentials)." },
         "linkedEntityId": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -505,6 +508,20 @@
       },
       "required": ["osmTileUrl", "osrmBaseUrl", "gpsIntervalSec", "staleThresholdSec", "updatedAt"]
     },
+    "RetiredUserId": {
+      "title": "RetiredUserId",
+      "description": "Immutable tombstone blocking reuse of permanently deleted User IDs.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 3, "maxLength": 40, "pattern": "^[a-zA-Z0-9._\\-]+$" },
+        "role": { "type": "string", "enum": ["principal", "admin", "teacher", "driver", "conductor", "school_staff", "parent"] },
+        "schoolId": { "type": "string", "maxLength": 64 },
+        "deletedByUid": { "type": "string", "maxLength": 128 },
+        "childRecordsPreserved": { "type": "boolean" },
+        "deletedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "role", "schoolId", "deletedByUid", "deletedAt"]
+    },
     "MetaSentinel": {
       "title": "MetaSentinel",
       "description": "One-time initialization marker preventing duplicate seeding.",
@@ -522,6 +539,7 @@
     "/super_admins/{uid}": { "schema": { "$ref": "#/entities/SuperAdmin" }, "description": "Platform owner registry" },
     "/principals/{principalId}": { "schema": { "$ref": "#/entities/Principal" }, "description": "School principals isolated by schoolId" },
     "/school_users/{uid}": { "schema": { "$ref": "#/entities/SchoolUser" }, "description": "Multi-tenant school user memberships" },
+    "/retired_user_ids/{retiredId}": { "schema": { "$ref": "#/entities/RetiredUserId" }, "description": "Immutable permanently retired User IDs" },
     "/school_settings/{schoolId}": { "schema": { "$ref": "#/entities/SchoolSetting" }, "description": "Tenant operational settings" },
     "/school_subscriptions/{schoolId}": { "schema": { "$ref": "#/entities/SchoolSubscription" }, "description": "School subscription plans (Super Admin only)" },
     "/admins/{uid}": { "schema": { "$ref": "#/entities/Admin" }, "description": "Verified admins registry" },

@@ -58,6 +58,10 @@ service cloud.firestore {
       return val is list && val.size() <= maxSize && (val.size() == 0 || val[0] is string);
     }
 
+    function isValidUserIdKey(id) {
+      return id is string && id.size() >= 3 && id.size() <= 40 && id.matches('^[a-zA-Z0-9._\\-]+$');
+    }
+
     function isSuperAdmin() {
       return isVerified() && (
         request.auth.token.email == 'vikash1982choudhari@gmail.com' ||
@@ -65,43 +69,95 @@ service cloud.firestore {
       );
     }
 
+    function userRoleDocExists() {
+      return isVerified() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function getUserDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isUserActive() {
+      return isSuperAdmin() || (
+        !userRoleDocExists() ||
+        !('status' in getUserDoc()) ||
+        getUserDoc().status == 'active'
+      );
+    }
+
     function isAdmin() {
-      return isSuperAdmin() || (isVerified() && (
+      return isSuperAdmin() || (isVerified() && isUserActive() && (
         exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
         (userRoleDocExists() && getUserRole() in ['admin', 'principal'])
       ));
     }
 
-    function userRoleDocExists() {
-      return isVerified() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
-    }
-
     function getUserRole() {
-      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role;
+      return getUserDoc().role;
     }
 
     function getUserSchoolId() {
-      return userRoleDocExists() ? get(/databases/$(database)/documents/users/$(request.auth.uid)).data.schoolId : '';
+      return (userRoleDocExists() && isUserActive()) ? getUserDoc().schoolId : '';
+    }
+
+    function getUserLinkedEntityId() {
+      return (userRoleDocExists() && isUserActive() && 'linkedEntityId' in getUserDoc())
+        ? getUserDoc().linkedEntityId
+        : '';
     }
 
     function belongsToMySchool(schoolId) {
-      return isSuperAdmin() || (userRoleDocExists() && getUserSchoolId() == schoolId);
+      return isSuperAdmin() || (userRoleDocExists() && isUserActive() && getUserSchoolId() == schoolId);
+    }
+
+    function isUserIdNotRetired(userId) {
+      return !(userId is string) || !exists(/databases/$(database)/documents/retired_user_ids/$(userId));
+    }
+
+    function isTeacher() {
+      return isAdmin() || (userRoleDocExists() && isUserActive() && getUserRole() == 'teacher');
     }
 
     function isDriver() {
-      return isAdmin() || (userRoleDocExists() && getUserRole() == 'driver');
+      return isAdmin() || (userRoleDocExists() && isUserActive() && getUserRole() == 'driver');
     }
 
     function isConductor() {
-      return isAdmin() || (userRoleDocExists() && getUserRole() == 'conductor');
+      return isAdmin() || (userRoleDocExists() && isUserActive() && getUserRole() == 'conductor');
     }
 
     function isSchoolStaff() {
-      return isAdmin() || (userRoleDocExists() && getUserRole() == 'school_staff');
+      return isAdmin() || (userRoleDocExists() && isUserActive() && getUserRole() == 'school_staff');
     }
 
     function isAnyStaff() {
-      return isAdmin() || (userRoleDocExists() && getUserRole() in ['super_admin', 'principal', 'admin', 'driver', 'conductor', 'school_staff']);
+      return isAdmin() || (userRoleDocExists() && isUserActive() && getUserRole() in ['super_admin', 'principal', 'admin', 'teacher', 'driver', 'conductor', 'school_staff']);
+    }
+
+    function isAssignedDriverOfBus(busData) {
+      return isAdmin() || (
+        userRoleDocExists()
+        && isUserActive()
+        && getUserRole() == 'driver'
+        && getUserSchoolId() == busData.schoolId
+        && (
+          ('driverId' in busData && getUserLinkedEntityId() != '' && busData.driverId == getUserLinkedEntityId()) ||
+          ('driverId' in busData && busData.driverId == request.auth.uid)
+        )
+      );
+    }
+
+    function isAssignedConductorOfTrip(tripData) {
+      return isAdmin() || (
+        userRoleDocExists()
+        && isUserActive()
+        && getUserRole() == 'conductor'
+        && getUserSchoolId() == tripData.schoolId
+        && (
+          (getUserLinkedEntityId() != '' && tripData.conductorId == getUserLinkedEntityId()) ||
+          tripData.conductorId == request.auth.uid
+        )
+      );
     }
 
     // ---------------------------------------------------------
@@ -154,10 +210,20 @@ service cloud.firestore {
         && d.keys().hasOnly(['schoolId', 'uid', 'userId', 'displayName', 'role', 'status', 'createdAt', 'updatedAt'])
         && isValidId(d.schoolId)
         && isOptStr(d, 'uid', 128)
-        && isStr(d.userId, 3, 40)
+        && isValidUserIdKey(d.userId)
         && isStr(d.displayName, 2, 120)
-        && d.role in ['principal', 'admin', 'driver', 'conductor', 'school_staff', 'parent']
+        && d.role in ['principal', 'admin', 'teacher', 'driver', 'conductor', 'school_staff', 'parent']
         && d.status in ['active', 'suspended'];
+    }
+
+    function isValidRetiredUserId(d) {
+      return d.keys().hasAll(['userId', 'role', 'schoolId', 'deletedByUid', 'deletedAt'])
+        && d.keys().hasOnly(['userId', 'role', 'schoolId', 'deletedByUid', 'childRecordsPreserved', 'deletedAt'])
+        && isValidUserIdKey(d.userId)
+        && d.role in ['principal', 'admin', 'teacher', 'driver', 'conductor', 'school_staff', 'parent']
+        && isValidId(d.schoolId)
+        && isValidId(d.deletedByUid)
+        && (!('childRecordsPreserved' in d) || d.childRecordsPreserved is bool);
     }
 
     function isValidSchoolSetting(d) {
@@ -194,11 +260,14 @@ service cloud.firestore {
 
     function isValidUserProfile(d) {
       return d.keys().hasAll(['uid', 'displayName', 'role', 'schoolId', 'createdAt'])
-        && d.keys().hasOnly(['uid', 'displayName', 'role', 'schoolId', 'linkedEntityId', 'createdAt', 'updatedAt'])
+        && d.keys().hasOnly(['uid', 'userId', 'displayName', 'role', 'schoolId', 'status', 'permissions', 'linkedEntityId', 'createdAt', 'updatedAt'])
         && isValidId(d.uid)
+        && isOptStr(d, 'userId', 40)
         && isStr(d.displayName, 1, 120)
-        && d.role in ['super_admin', 'principal', 'admin', 'driver', 'conductor', 'school_staff', 'parent']
+        && d.role in ['super_admin', 'principal', 'admin', 'teacher', 'driver', 'conductor', 'school_staff', 'parent']
         && isValidId(d.schoolId)
+        && (!('status' in d) || d.status in ['active', 'suspended'])
+        && (!('permissions' in d) || isBoundedStrList(d.permissions, 20))
         && isOptStr(d, 'linkedEntityId', 128);
     }
 
@@ -523,9 +592,28 @@ service cloud.firestore {
     match /school_users/{uid} {
       allow get: if isValidId(uid) && isVerified() && (isSuperAdmin() || belongsToMySchool(existing().schoolId));
       allow list: if isVerified() && (isSuperAdmin() || (isAdmin() && resource.data.schoolId == getUserSchoolId()));
-      allow create: if isValidId(uid) && isValidSchoolUser(incoming()) && incoming().createdAt == request.time && (isSuperAdmin() || (isAdmin() && belongsToMySchool(incoming().schoolId)));
-      allow update: if isValidId(uid) && isValidSchoolUser(incoming()) && incoming().createdAt == existing().createdAt && incoming().schoolId == existing().schoolId && incoming().updatedAt == request.time && (isSuperAdmin() || (isAdmin() && belongsToMySchool(existing().schoolId)));
-      allow delete: if isValidId(uid) && (isSuperAdmin() || (isAdmin() && belongsToMySchool(existing().schoolId)));
+      allow create: if isValidId(uid) && isValidSchoolUser(incoming()) && incoming().createdAt == request.time && isUserIdNotRetired(incoming().userId) && (
+        isSuperAdmin() ||
+        (isAdmin() && belongsToMySchool(incoming().schoolId) && !(incoming().role in ['super_admin', 'principal']))
+      );
+      allow update: if isValidId(uid) && isValidSchoolUser(incoming()) && incoming().createdAt == existing().createdAt && incoming().schoolId == existing().schoolId && incoming().userId == existing().userId && incoming().updatedAt == request.time && (
+        isSuperAdmin() ||
+        (isAdmin() && belongsToMySchool(existing().schoolId) && !(existing().role in ['super_admin', 'principal']) && !(incoming().role in ['super_admin', 'principal']))
+      );
+      allow delete: if isValidId(uid) && (
+        isSuperAdmin() ||
+        (isAdmin() && belongsToMySchool(existing().schoolId) && !(existing().role in ['super_admin', 'principal']))
+      );
+    }
+
+    match /retired_user_ids/{retiredId} {
+      allow get: if isValidUserIdKey(retiredId) && isVerified() && (isSuperAdmin() || (isAdmin() && belongsToMySchool(existing().schoolId)));
+      allow list: if isVerified() && (isSuperAdmin() || (isAdmin() && resource.data.schoolId == getUserSchoolId()));
+      allow create: if isValidUserIdKey(retiredId) && isValidRetiredUserId(incoming()) && incoming().userId == retiredId && incoming().deletedByUid == request.auth.uid && incoming().deletedAt == request.time && (
+        isSuperAdmin() ||
+        (isAdmin() && belongsToMySchool(incoming().schoolId) && incoming().role != 'principal')
+      );
+      allow update, delete: if false;
     }
 
     match /school_settings/{schoolId} {
@@ -550,170 +638,182 @@ service cloud.firestore {
     }
 
     match /users/{uid} {
-      allow get: if isValidId(uid) && isVerified() && (uid == request.auth.uid || isAdmin());
-      allow list: if isAdmin();
-      allow create: if isValidId(uid) && isValidUserProfile(incoming()) && incoming().createdAt == request.time && (
-        isAdmin() || (uid == request.auth.uid && incoming().uid == request.auth.uid && incoming().role == 'parent')
+      allow get: if isValidId(uid) && isVerified() && (uid == request.auth.uid || isSuperAdmin() || (isAdmin() && belongsToMySchool(existing().schoolId)));
+      allow list: if isVerified() && (isSuperAdmin() || (isAdmin() && resource.data.schoolId == getUserSchoolId()));
+      allow create: if isValidId(uid) && isValidUserProfile(incoming()) && incoming().createdAt == request.time && (!('userId' in incoming()) || isUserIdNotRetired(incoming().userId)) && (
+        isSuperAdmin() ||
+        (isAdmin() && belongsToMySchool(incoming().schoolId) && !(incoming().role in ['super_admin', 'principal'])) ||
+        (uid == request.auth.uid && incoming().uid == request.auth.uid && incoming().role == 'parent' && (!('status' in incoming()) || incoming().status == 'active'))
       );
-      allow update: if isValidId(uid) && isValidUserProfile(incoming()) && incoming().createdAt == existing().createdAt && incoming().uid == existing().uid && incoming().updatedAt == request.time && isAdmin();
-      allow delete: if isValidId(uid) && isAdmin();
+      allow update: if isValidId(uid) && isValidUserProfile(incoming()) && incoming().createdAt == existing().createdAt && incoming().uid == existing().uid && incoming().updatedAt == request.time && (
+        isSuperAdmin() ||
+        (isAdmin() && belongsToMySchool(existing().schoolId) && incoming().schoolId == existing().schoolId && !(existing().role in ['super_admin', 'principal']) && !(incoming().role in ['super_admin', 'principal']))
+      );
+      allow delete: if isValidId(uid) && (isSuperAdmin() || (isAdmin() && belongsToMySchool(existing().schoolId) && !(existing().role in ['super_admin', 'principal'])));
     }
 
     match /parents/{parentId} {
-      allow get: if isValidId(parentId) && isVerified() && (isAdmin() || existing().uid == request.auth.uid);
-      allow list: if isVerified() && (isAdmin() || resource.data.uid == request.auth.uid);
-      allow create: if isValidId(parentId) && isValidParent(incoming()) && incoming().createdAt == request.time && isAdmin();
-      allow update: if isValidId(parentId) && isValidParent(incoming()) && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && isAdmin();
-      allow delete: if isValidId(parentId) && isAdmin();
+      allow get: if isValidId(parentId) && isVerified() && belongsToMySchool(existing().schoolId) && (isAdmin() || existing().uid == request.auth.uid);
+      allow list: if isVerified() && (isSuperAdmin() || (isAdmin() && resource.data.schoolId == getUserSchoolId()) || resource.data.uid == request.auth.uid);
+      allow create: if isValidId(parentId) && isValidParent(incoming()) && incoming().createdAt == request.time && isAdmin() && belongsToMySchool(incoming().schoolId);
+      allow update: if isValidId(parentId) && isValidParent(incoming()) && incoming().createdAt == existing().createdAt && incoming().schoolId == existing().schoolId && incoming().updatedAt == request.time && isAdmin() && belongsToMySchool(existing().schoolId);
+      allow delete: if isValidId(parentId) && isAdmin() && belongsToMySchool(existing().schoolId);
     }
 
     match /students/{studentId} {
-      allow get: if isValidId(studentId) && isVerified() && (
+      allow get: if isValidId(studentId) && isVerified() && isUserActive() && belongsToMySchool(existing().schoolId) && (
         isAnyStaff() || ('parentUids' in existing() && request.auth.uid in existing().parentUids)
       );
-      allow list: if isVerified() && (
-        isAnyStaff() || ('parentUids' in resource.data && request.auth.uid in resource.data.parentUids)
+      allow list: if isVerified() && isUserActive() && (
+        isSuperAdmin() ||
+        (isAnyStaff() && resource.data.schoolId == getUserSchoolId()) ||
+        (userRoleDocExists() && 'parentUids' in resource.data && request.auth.uid in resource.data.parentUids)
       );
-      allow create: if isValidId(studentId) && isValidStudent(incoming()) && incoming().createdAt == request.time && isAdmin();
-      allow update: if isValidId(studentId) && isValidStudent(incoming()) && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && isAdmin();
-      allow delete: if isValidId(studentId) && isAdmin();
+      allow create: if isValidId(studentId) && isValidStudent(incoming()) && incoming().createdAt == request.time && isAdmin() && belongsToMySchool(incoming().schoolId);
+      allow update: if isValidId(studentId) && isValidStudent(incoming()) && incoming().createdAt == existing().createdAt && incoming().schoolId == existing().schoolId && incoming().updatedAt == request.time && isAdmin() && belongsToMySchool(existing().schoolId);
+      allow delete: if isValidId(studentId) && isAdmin() && belongsToMySchool(existing().schoolId);
     }
 
     match /drivers/{driverId} {
-      allow get: if isValidId(driverId) && isVerified();
-      allow list: if isVerified();
-      allow create: if isValidId(driverId) && isValidDriver(incoming()) && incoming().createdAt == request.time && isAdmin();
-      allow update: if isValidId(driverId) && isValidDriver(incoming()) && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && isAdmin();
-      allow delete: if isValidId(driverId) && isAdmin();
+      allow get: if isValidId(driverId) && isVerified() && belongsToMySchool(existing().schoolId);
+      allow list: if isVerified() && (isSuperAdmin() || resource.data.schoolId == getUserSchoolId());
+      allow create: if isValidId(driverId) && isValidDriver(incoming()) && incoming().createdAt == request.time && isAdmin() && belongsToMySchool(incoming().schoolId);
+      allow update: if isValidId(driverId) && isValidDriver(incoming()) && incoming().createdAt == existing().createdAt && incoming().schoolId == existing().schoolId && incoming().updatedAt == request.time && isAdmin() && belongsToMySchool(existing().schoolId);
+      allow delete: if isValidId(driverId) && isAdmin() && belongsToMySchool(existing().schoolId);
     }
 
     match /conductors/{conductorId} {
-      allow get: if isValidId(conductorId) && isVerified();
-      allow list: if isVerified();
-      allow create: if isValidId(conductorId) && isValidConductor(incoming()) && incoming().createdAt == request.time && isAdmin();
-      allow update: if isValidId(conductorId) && isValidConductor(incoming()) && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && isAdmin();
-      allow delete: if isValidId(conductorId) && isAdmin();
+      allow get: if isValidId(conductorId) && isVerified() && belongsToMySchool(existing().schoolId);
+      allow list: if isVerified() && (isSuperAdmin() || resource.data.schoolId == getUserSchoolId());
+      allow create: if isValidId(conductorId) && isValidConductor(incoming()) && incoming().createdAt == request.time && isAdmin() && belongsToMySchool(incoming().schoolId);
+      allow update: if isValidId(conductorId) && isValidConductor(incoming()) && incoming().createdAt == existing().createdAt && incoming().schoolId == existing().schoolId && incoming().updatedAt == request.time && isAdmin() && belongsToMySchool(existing().schoolId);
+      allow delete: if isValidId(conductorId) && isAdmin() && belongsToMySchool(existing().schoolId);
     }
 
     match /school_staff/{staffId} {
-      allow get: if isValidId(staffId) && isVerified() && isAnyStaff();
-      allow list: if isVerified() && isAnyStaff();
-      allow create: if isValidId(staffId) && isValidSchoolStaff(incoming()) && incoming().createdAt == request.time && isAdmin();
-      allow update: if isValidId(staffId) && isValidSchoolStaff(incoming()) && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && isAdmin();
-      allow delete: if isValidId(staffId) && isAdmin();
+      allow get: if isValidId(staffId) && isVerified() && belongsToMySchool(existing().schoolId) && isAnyStaff();
+      allow list: if isVerified() && (isSuperAdmin() || (isAnyStaff() && resource.data.schoolId == getUserSchoolId()));
+      allow create: if isValidId(staffId) && isValidSchoolStaff(incoming()) && incoming().createdAt == request.time && isAdmin() && belongsToMySchool(incoming().schoolId);
+      allow update: if isValidId(staffId) && isValidSchoolStaff(incoming()) && incoming().createdAt == existing().createdAt && incoming().schoolId == existing().schoolId && incoming().updatedAt == request.time && isAdmin() && belongsToMySchool(existing().schoolId);
+      allow delete: if isValidId(staffId) && isAdmin() && belongsToMySchool(existing().schoolId);
     }
 
     match /buses/{busId} {
-      allow get: if isValidId(busId) && isVerified();
-      allow list: if isVerified();
-      allow create: if isValidId(busId) && isValidBus(incoming()) && incoming().createdAt == request.time && isAdmin();
-      allow update: if isValidId(busId) && isValidBus(incoming()) && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && (
-        isAdmin() ||
-        (isDriver() && incoming().diff(existing()).affectedKeys().hasOnly(['lastLat', 'lastLng', 'lastSpeedKmh', 'lastHeading', 'lastGpsAt', 'activeTripId', 'status', 'updatedAt']))
+      allow get: if isValidId(busId) && isVerified() && belongsToMySchool(existing().schoolId);
+      allow list: if isVerified() && (isSuperAdmin() || resource.data.schoolId == getUserSchoolId());
+      allow create: if isValidId(busId) && isValidBus(incoming()) && incoming().createdAt == request.time && isAdmin() && belongsToMySchool(incoming().schoolId);
+      allow update: if isValidId(busId) && isValidBus(incoming()) && incoming().createdAt == existing().createdAt && incoming().schoolId == existing().schoolId && incoming().updatedAt == request.time && (
+        (isAdmin() && belongsToMySchool(existing().schoolId)) ||
+        (isAssignedDriverOfBus(existing()) && incoming().diff(existing()).affectedKeys().hasOnly(['lastLat', 'lastLng', 'lastSpeedKmh', 'lastHeading', 'lastGpsAt', 'activeTripId', 'status', 'updatedAt']))
       );
-      allow delete: if isValidId(busId) && isAdmin();
+      allow delete: if isValidId(busId) && isAdmin() && belongsToMySchool(existing().schoolId);
     }
 
     match /stops/{stopId} {
-      allow get: if isValidId(stopId) && isVerified();
-      allow list: if isVerified();
-      allow create: if isValidId(stopId) && isValidStop(incoming()) && incoming().createdAt == request.time && isAdmin();
-      allow update: if isValidId(stopId) && isValidStop(incoming()) && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && isAdmin();
-      allow delete: if isValidId(stopId) && isAdmin();
+      allow get: if isValidId(stopId) && isVerified() && belongsToMySchool(existing().schoolId);
+      allow list: if isVerified() && (isSuperAdmin() || resource.data.schoolId == getUserSchoolId());
+      allow create: if isValidId(stopId) && isValidStop(incoming()) && incoming().createdAt == request.time && isAdmin() && belongsToMySchool(incoming().schoolId);
+      allow update: if isValidId(stopId) && isValidStop(incoming()) && incoming().createdAt == existing().createdAt && incoming().schoolId == existing().schoolId && incoming().updatedAt == request.time && isAdmin() && belongsToMySchool(existing().schoolId);
+      allow delete: if isValidId(stopId) && isAdmin() && belongsToMySchool(existing().schoolId);
     }
 
     match /routes/{routeId} {
-      allow get: if isValidId(routeId) && isVerified();
-      allow list: if isVerified();
-      allow create: if isValidId(routeId) && isValidRoute(incoming()) && incoming().createdAt == request.time && isAdmin();
-      allow update: if isValidId(routeId) && isValidRoute(incoming()) && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && isAdmin();
-      allow delete: if isValidId(routeId) && isAdmin();
+      allow get: if isValidId(routeId) && isVerified() && belongsToMySchool(existing().schoolId);
+      allow list: if isVerified() && (isSuperAdmin() || resource.data.schoolId == getUserSchoolId());
+      allow create: if isValidId(routeId) && isValidRoute(incoming()) && incoming().createdAt == request.time && isAdmin() && belongsToMySchool(incoming().schoolId);
+      allow update: if isValidId(routeId) && isValidRoute(incoming()) && incoming().createdAt == existing().createdAt && incoming().schoolId == existing().schoolId && incoming().updatedAt == request.time && isAdmin() && belongsToMySchool(existing().schoolId);
+      allow delete: if isValidId(routeId) && isAdmin() && belongsToMySchool(existing().schoolId);
     }
 
     match /qr_tokens/{tokenId} {
-      allow get: if isValidId(tokenId) && isVerified() && isAnyStaff();
-      allow list: if isVerified() && isAnyStaff();
-      allow create: if isValidId(tokenId) && isValidQrToken(incoming()) && incoming().createdAt == request.time && incoming().issuedByUid == request.auth.uid && isAdmin();
-      allow update: if isValidId(tokenId) && isValidQrToken(incoming()) && incoming().createdAt == existing().createdAt && incoming().tokenCode == existing().tokenCode && incoming().studentId == existing().studentId && incoming().updatedAt == request.time && isAdmin();
+      allow get: if isValidId(tokenId) && isVerified() && belongsToMySchool(existing().schoolId) && isAnyStaff();
+      allow list: if isVerified() && (isSuperAdmin() || (isAnyStaff() && resource.data.schoolId == getUserSchoolId()));
+      allow create: if isValidId(tokenId) && isValidQrToken(incoming()) && incoming().createdAt == request.time && incoming().issuedByUid == request.auth.uid && isAdmin() && belongsToMySchool(incoming().schoolId);
+      allow update: if isValidId(tokenId) && isValidQrToken(incoming()) && incoming().createdAt == existing().createdAt && incoming().schoolId == existing().schoolId && incoming().tokenCode == existing().tokenCode && incoming().studentId == existing().studentId && incoming().updatedAt == request.time && isAdmin() && belongsToMySchool(existing().schoolId);
       allow delete: if false;
     }
 
     match /trips/{tripId} {
-      allow get: if isValidId(tripId) && isVerified();
-      allow list: if isVerified();
-      allow create: if isValidId(tripId) && isValidTrip(incoming()) && incoming().createdAt == request.time && isAdmin();
-      allow update: if isValidId(tripId) && isValidTrip(incoming()) && incoming().createdAt == existing().createdAt && incoming().busId == existing().busId && incoming().updatedAt == request.time && (
-        isAdmin() ||
-        (existing().status != 'completed' && isDriver() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'currentLat', 'currentLng', 'lastSpeedKmh', 'lastHeading', 'currentStopIndex', 'notifiedKeys', 'delayMinutes', 'delayReason', 'lastGpsAt', 'startedAt', 'endedAt', 'updatedAt']))
+      allow get: if isValidId(tripId) && isVerified() && belongsToMySchool(existing().schoolId);
+      allow list: if isVerified() && (isSuperAdmin() || resource.data.schoolId == getUserSchoolId());
+      allow create: if isValidId(tripId) && isValidTrip(incoming()) && incoming().createdAt == request.time && isAdmin() && belongsToMySchool(incoming().schoolId);
+      allow update: if isValidId(tripId) && isValidTrip(incoming()) && incoming().createdAt == existing().createdAt && incoming().schoolId == existing().schoolId && incoming().busId == existing().busId && incoming().updatedAt == request.time && (
+        (isAdmin() && belongsToMySchool(existing().schoolId)) ||
+        (existing().status != 'completed' && isAssignedDriverOfBus(existing()) && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'currentLat', 'currentLng', 'lastSpeedKmh', 'lastHeading', 'currentStopIndex', 'notifiedKeys', 'delayMinutes', 'delayReason', 'lastGpsAt', 'startedAt', 'endedAt', 'updatedAt']))
       );
-      allow delete: if isValidId(tripId) && isAdmin();
+      allow delete: if isValidId(tripId) && isAdmin() && belongsToMySchool(existing().schoolId);
     }
 
     match /gps_locations/{locationId} {
-      allow get: if isValidId(locationId) && isVerified() && isAnyStaff();
-      allow list: if isVerified() && isAnyStaff();
-      allow create: if isValidId(locationId) && isValidGpsLocation(incoming()) && incoming().createdAt == request.time && isDriver();
+      allow get: if isValidId(locationId) && isVerified() && belongsToMySchool(existing().schoolId) && isAnyStaff();
+      allow list: if isVerified() && (isSuperAdmin() || (isAnyStaff() && resource.data.schoolId == getUserSchoolId()));
+      allow create: if isValidId(locationId) && isValidGpsLocation(incoming()) && incoming().createdAt == request.time && isDriver() && belongsToMySchool(incoming().schoolId);
       allow update, delete: if false;
     }
 
     match /attendance_events/{eventId} {
-      allow get: if isValidId(eventId) && isVerified() && (
+      allow get: if isValidId(eventId) && isVerified() && isUserActive() && belongsToMySchool(existing().schoolId) && (
         isAnyStaff() || ('parentUids' in existing() && request.auth.uid in existing().parentUids)
       );
-      allow list: if isVerified() && (
-        isAnyStaff() || ('parentUids' in resource.data && request.auth.uid in resource.data.parentUids)
+      allow list: if isVerified() && isUserActive() && (
+        isSuperAdmin() ||
+        (isAnyStaff() && resource.data.schoolId == getUserSchoolId()) ||
+        (userRoleDocExists() && 'parentUids' in resource.data && request.auth.uid in resource.data.parentUids)
       );
-      allow create: if isValidId(eventId) && isValidAttendanceEvent(incoming()) && incoming().createdAt == request.time && (isAdmin() || isConductor() || isSchoolStaff());
-      allow update: if isValidId(eventId) && isValidAttendanceEvent(incoming()) && incoming().createdAt == existing().createdAt && incoming().studentId == existing().studentId && incoming().updatedAt == request.time && isAdmin();
+      allow create: if isValidId(eventId) && isValidAttendanceEvent(incoming()) && incoming().createdAt == request.time && belongsToMySchool(incoming().schoolId) && (
+        isAdmin() || isSchoolStaff() || isAssignedConductorOfTrip(incoming())
+      );
+      allow update: if isValidId(eventId) && isValidAttendanceEvent(incoming()) && incoming().createdAt == existing().createdAt && incoming().schoolId == existing().schoolId && incoming().studentId == existing().studentId && incoming().updatedAt == request.time && isAdmin() && belongsToMySchool(existing().schoolId);
       allow delete: if false;
     }
 
     match /notifications/{notificationId} {
-      allow get: if isValidId(notificationId) && isVerified() && (
+      allow get: if isValidId(notificationId) && isVerified() && isUserActive() && belongsToMySchool(existing().schoolId) && (
         isAnyStaff() ||
         existing().audience == 'all_parents' ||
         ('parentUids' in existing() && request.auth.uid in existing().parentUids)
       );
-      allow list: if isVerified() && (
-        isAnyStaff() ||
-        resource.data.audience == 'all_parents' ||
-        ('parentUids' in resource.data && request.auth.uid in resource.data.parentUids)
+      allow list: if isVerified() && isUserActive() && (
+        isSuperAdmin() ||
+        (isAnyStaff() && resource.data.schoolId == getUserSchoolId()) ||
+        (resource.data.schoolId == getUserSchoolId() && resource.data.audience == 'all_parents') ||
+        (userRoleDocExists() && 'parentUids' in resource.data && request.auth.uid in resource.data.parentUids)
       );
-      allow create: if isValidId(notificationId) && isValidNotification(incoming()) && incoming().createdAt == request.time && isAnyStaff();
-      allow update: if isValidId(notificationId) && isValidNotification(incoming()) && incoming().createdAt == existing().createdAt && (
+      allow create: if isValidId(notificationId) && isValidNotification(incoming()) && incoming().createdAt == request.time && isAnyStaff() && belongsToMySchool(incoming().schoolId);
+      allow update: if isValidId(notificationId) && isValidNotification(incoming()) && incoming().createdAt == existing().createdAt && incoming().schoolId == existing().schoolId && belongsToMySchool(existing().schoolId) && (
         isAdmin() ||
         (incoming().diff(existing()).affectedKeys().hasOnly(['readByUids']))
       );
-      allow delete: if isValidId(notificationId) && isAdmin();
+      allow delete: if isValidId(notificationId) && isAdmin() && belongsToMySchool(existing().schoolId);
     }
 
     match /emergency_alerts/{alertId} {
-      allow get: if isValidId(alertId) && isVerified() && isAnyStaff();
-      allow list: if isVerified() && isAnyStaff();
-      allow create: if isValidId(alertId) && isValidEmergencyAlert(incoming()) && incoming().createdAt == request.time && incoming().reportedByUid == request.auth.uid && isAnyStaff();
-      allow update: if isValidId(alertId) && isValidEmergencyAlert(incoming()) && incoming().createdAt == existing().createdAt && incoming().reportedByUid == existing().reportedByUid && incoming().updatedAt == request.time && isAdmin();
+      allow get: if isValidId(alertId) && isVerified() && belongsToMySchool(existing().schoolId) && isAnyStaff();
+      allow list: if isVerified() && (isSuperAdmin() || (isAnyStaff() && resource.data.schoolId == getUserSchoolId()));
+      allow create: if isValidId(alertId) && isValidEmergencyAlert(incoming()) && incoming().createdAt == request.time && incoming().reportedByUid == request.auth.uid && isAnyStaff() && belongsToMySchool(incoming().schoolId);
+      allow update: if isValidId(alertId) && isValidEmergencyAlert(incoming()) && incoming().createdAt == existing().createdAt && incoming().schoolId == existing().schoolId && incoming().reportedByUid == existing().reportedByUid && incoming().updatedAt == request.time && isAdmin() && belongsToMySchool(existing().schoolId);
       allow delete: if false;
     }
 
     match /student_assignments/{assignmentId} {
-      allow get: if isValidId(assignmentId) && isVerified() && isAnyStaff();
-      allow list: if isVerified() && isAnyStaff();
-      allow create: if isValidId(assignmentId) && isValidStudentAssignment(incoming()) && incoming().createdAt == request.time && isAdmin();
+      allow get: if isValidId(assignmentId) && isVerified() && belongsToMySchool(existing().schoolId) && isAnyStaff();
+      allow list: if isVerified() && (isSuperAdmin() || (isAnyStaff() && resource.data.schoolId == getUserSchoolId()));
+      allow create: if isValidId(assignmentId) && isValidStudentAssignment(incoming()) && incoming().createdAt == request.time && isAdmin() && belongsToMySchool(incoming().schoolId);
       allow update, delete: if false;
     }
 
     match /bus_assignments/{assignmentId} {
-      allow get: if isValidId(assignmentId) && isVerified();
-      allow list: if isVerified();
-      allow create: if isValidId(assignmentId) && isValidBusAssignment(incoming()) && incoming().createdAt == request.time && isAdmin();
-      allow update: if isValidId(assignmentId) && isValidBusAssignment(incoming()) && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && isAdmin();
-      allow delete: if isValidId(assignmentId) && isAdmin();
+      allow get: if isValidId(assignmentId) && isVerified() && belongsToMySchool(existing().schoolId);
+      allow list: if isVerified() && (isSuperAdmin() || resource.data.schoolId == getUserSchoolId());
+      allow create: if isValidId(assignmentId) && isValidBusAssignment(incoming()) && incoming().createdAt == request.time && isAdmin() && belongsToMySchool(incoming().schoolId);
+      allow update: if isValidId(assignmentId) && isValidBusAssignment(incoming()) && incoming().createdAt == existing().createdAt && incoming().schoolId == existing().schoolId && incoming().updatedAt == request.time && isAdmin() && belongsToMySchool(existing().schoolId);
+      allow delete: if isValidId(assignmentId) && isAdmin() && belongsToMySchool(existing().schoolId);
     }
 
     match /audit_logs/{logId} {
-      allow get: if isValidId(logId) && isAdmin();
-      allow list: if isAdmin();
-      allow create: if isValidId(logId) && isValidAuditLog(incoming()) && incoming().createdAt == request.time && isAnyStaff();
+      allow get: if isValidId(logId) && isAdmin() && belongsToMySchool(existing().schoolId);
+      allow list: if isVerified() && (isSuperAdmin() || (isAdmin() && resource.data.schoolId == getUserSchoolId()));
+      allow create: if isValidId(logId) && isValidAuditLog(incoming()) && incoming().createdAt == request.time && isAnyStaff() && belongsToMySchool(incoming().schoolId);
       allow update, delete: if false;
     }
 

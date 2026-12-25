@@ -13,11 +13,12 @@
 3. **Environment Variables** सेट करें:
    - `CORS_ALLOWED_ORIGINS` = `https://<your-project>.pages.dev,https://localhost,capacitor://localhost`
    - `CORS_ALLOWED_PAGES_HOST` = `<your-project>.pages.dev`
-   - (वैकल्पिक) `GOOGLE_MAPS_API_KEY`, `GEMINI_API_KEY`, `ADMIN_BOOTSTRAP_PASSCODE`, `SUPER_ADMIN_PASSCODE`
+   - `SUPER_ADMIN_USER_ID` = आपकी पसंद की Super Admin User ID
+   - `SUPER_ADMIN_PASSWORD` = आपका मज़बूत Super Admin Password (server पर केवल salted scrypt hash सेव होता है)
+   - (वैकल्पिक) `GOOGLE_MAPS_API_KEY`, `GEMINI_API_KEY`
 4. Deploy पूरा होने पर अपना वास्तविक Backend URL कॉपी करें (जैसे: `https://trackmybus-backend.onrender.com`)।
 5. Verify करें:
    - `https://<your-backend>.onrender.com/api/health` → `{ "status": "ok" }`
-   - `https://<your-backend>.onrender.com/api/demo-gps/health` → `{ "ok": true }`
 
 > **Render Free Tier Note:** 15 मिनट निष्क्रिय रहने पर सर्वर spin-down होता है और जागने में ~30–60 सेकंड लगते हैं। इनबाउंड WebSocket मैसेज से टाइमर रीसेट होता रहता है। चूँकि Free डिस्क अस्थायी (ephemeral) होती है, प्रोडक्शन लॉगिन डेटा के लिए स्थायी Firebase Firestore या Persistent Disk की सिफारिश की जाती है।
 
@@ -36,7 +37,6 @@
    - (वैकल्पिक) `RENDER_DEPLOY_HOOK_URL`
 4. (वैकल्पिक) **Variables** टैब में:
    - `CLOUDFLARE_PAGES_PROJECT` = `trackmybus` (यदि नाम अलग हो)
-   - `VITE_DEMO_MODE` = `true` (या प्रोडक्शन लॉगिन चालू करने के लिए `false`)
 
 हर `main` push पर GitHub Actions अपने आप TypeScript check, Vite build, OTA bundle publish और Cloudflare Pages live deploy करेगा।
 

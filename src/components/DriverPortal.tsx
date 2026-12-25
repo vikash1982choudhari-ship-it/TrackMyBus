@@ -5,10 +5,7 @@ import {
   AlertTriangle,
   Check,
   Clock,
-  Copy,
-  FlaskConical,
   LocateFixed,
-  Navigation,
   Play,
   Radio,
   ShieldAlert,
@@ -21,7 +18,6 @@ import {
 } from 'lucide-react';
 import { db } from '../lib/firebase.ts';
 import {
-  bearingDegrees,
   distanceMeters,
   estimateEtaMinutes,
   formatDistance,
@@ -37,8 +33,6 @@ import {
   type LocationFix,
 } from '../lib/locationProvider.ts';
 import type { LiveTransportMode, SendGpsPayload, ServerSyncState } from '../hooks/useLiveSocket.ts';
-import { DEFAULT_SCHOOL_ID } from '../lib/seedData.ts';
-import { DEMO_SCHOOL_ID } from '../config/demo.ts';
 import { LiveBusMap } from './LiveBusMap.tsx';
 import type {
   AppSetting,
@@ -57,7 +51,6 @@ type DriverLocalGpsStatus =
   | 'idle'
   | 'requesting'
   | 'active'
-  | 'simulated'
   | 'permission_denied'
   | 'position_unavailable'
   | 'timeout'
@@ -73,6 +66,7 @@ interface WakeLockSentinelLike {
 interface DriverPortalProps {
   userUid: string;
   userName: string;
+  schoolId?: string;
   schoolName?: string;
   buses: Bus[];
   routes: Route[];
@@ -82,8 +76,6 @@ interface DriverPortalProps {
   students: Student[];
   livePackets: Record<string, LiveGpsPacket>;
   settings: AppSetting | null;
-  demoMode?: boolean;
-  initialBusId?: string;
   transportMode?: LiveTransportMode;
   serverSyncState?: ServerSyncState;
   retryCount?: number;
@@ -95,8 +87,6 @@ interface DriverPortalProps {
   lastSendError?: string | null;
   hasPendingFix?: boolean;
   onRetrySync?: () => Promise<void>;
-  onDemoUpdateTrip?: (tripId: string, patch: Partial<Trip>) => Promise<void>;
-  onDemoUpdateBus?: (busId: string, patch: Partial<Bus>) => Promise<void>;
   sendGpsUpdate: (pkt: SendGpsPayload) => void;
   reportDriverState?: (
     busId: string,
@@ -104,7 +94,7 @@ interface DriverPortalProps {
       DriverGpsState,
       'stopped' | 'background' | 'permission_denied' | 'gps_off' | 'offline'
     >,
-    opts?: { status?: string; tripId?: string; gpsSource?: GpsSourceType }
+    opts?: { status?: string; tripId?: string }
   ) => Promise<void>;
   broadcastEvent: (evt: {
     type: 'trip:status' | 'alert:emergency' | 'notification:new';
@@ -140,6 +130,7 @@ interface DriverPortalProps {
 export function DriverPortal({
   userUid,
   userName,
+  schoolId,
   schoolName,
   buses,
   routes,
@@ -149,8 +140,6 @@ export function DriverPortal({
   students,
   livePackets,
   settings,
-  demoMode = false,
-  initialBusId,
   transportMode = 'connecting',
   serverSyncState = 'idle',
   retryCount = 0,
@@ -162,39 +151,28 @@ export function DriverPortal({
   lastSendError = null,
   hasPendingFix = false,
   onRetrySync,
-  onDemoUpdateTrip,
-  onDemoUpdateBus,
   sendGpsUpdate,
   reportDriverState,
   broadcastEvent,
   createNotification,
   createAlert,
 }: DriverPortalProps) {
-  const [selectedTripId, setSelectedTripId] = useState<string>(() => {
-    if (initialBusId) {
-      const match = trips.find((t) => t.busId === initialBusId);
-      if (match) return match.id;
-    }
-    return trips[0]?.id || '';
-  });
+  const [selectedTripId, setSelectedTripId] = useState<string>(() => trips[0]?.id || '');
 
   const [gpsStatus, setGpsStatus] = useState<DriverLocalGpsStatus>('idle');
   const [gpsErrorMsg, setGpsErrorMsg] = useState<string>('');
   const [lastRealFix, setLastRealFix] = useState<LocationFix | null>(null);
   const [fixCount, setFixCount] = useState<number>(0);
-  const [simulating, setSimulating] = useState(false);
   const [statusMessage, setStatusMessage] = useState('');
   const [permissionState, setPermissionState] = useState<'granted' | 'prompt' | 'denied' | 'unknown'>('unknown');
   const [wakeLockActive, setWakeLockActive] = useState(false);
   const [wentBackgroundAt, setWentBackgroundAt] = useState<string | null>(null);
-  const [copiedLink, setCopiedLink] = useState(false);
   const [delayReason, setDelayReason] = useState('');
   const [delayMinutes, setDelayMinutes] = useState('15');
   const [busy, setBusy] = useState(false);
   const [, setClockTick] = useState(0);
 
   const locationProviderRef = useRef<BrowserGeolocationProvider | null>(null);
-  const simTimerRef = useRef<number | null>(null);
   const lastDbWriteRef = useRef<number>(0);
   const lastRealSendRef = useRef<number>(0);
   const firstRealFixRef = useRef<boolean>(true);
@@ -213,13 +191,10 @@ export function DriverPortal({
   }, []);
 
   useEffect(() => {
-    if (initialBusId) {
-      const match = trips.find((t) => t.busId === initialBusId);
-      if (match) setSelectedTripId(match.id);
-    } else if (!selectedTripId && trips.length > 0) {
+    if (!selectedTripId && trips.length > 0) {
       setSelectedTripId(trips[0].id);
     }
-  }, [trips, selectedTripId, initialBusId]);
+  }, [trips, selectedTripId]);
 
   useEffect(() => {
     void locationProviderRef.current?.checkPermission().then(setPermissionState);
@@ -269,14 +244,11 @@ export function DriverPortal({
     setWakeLockActive(false);
   }, []);
 
-  // Cleanup geolocation watcher, simulator & wake lock on unmount
+  // Cleanup geolocation watcher & wake lock on unmount
   useEffect(() => {
     return () => {
       gpsActiveRef.current = false;
       locationProviderRef.current?.stopWatching();
-      if (simTimerRef.current !== null) {
-        window.clearInterval(simTimerRef.current);
-      }
       void wakeLockRef.current?.release().catch(() => {});
     };
   }, []);
@@ -290,19 +262,17 @@ export function DriverPortal({
         if (gpsActiveRef.current) {
           setWentBackgroundAt(new Date().toISOString());
           setGpsStatus('background_paused');
-          if (currentBus && demoMode) {
+          if (currentBus) {
             void reportDriverState?.(currentBus.id, 'background', {
               tripId: currentTrip?.id,
-              gpsSource: 'device_gps',
             });
           }
         }
       } else {
-        // Came back to foreground
         if (gpsActiveRef.current) {
           setGpsStatus('active');
           setStatusMessage(
-            'App wapas foreground me aa gayi hai. Browser background me hone ke dauran GPS ruk sakta hai — ab fresh GPS updates resume ho gaye hain.'
+            'App returned to foreground. Live GPS updates have resumed.'
           );
           void acquireWakeLock();
         }
@@ -310,10 +280,9 @@ export function DriverPortal({
     };
 
     const onPageHide = () => {
-      if (gpsActiveRef.current && busRef.current && demoMode) {
+      if (gpsActiveRef.current && busRef.current) {
         void reportDriverState?.(busRef.current.id, 'background', {
           tripId: activeTripRef.current?.id,
-          gpsSource: 'device_gps',
         });
       }
     };
@@ -324,7 +293,7 @@ export function DriverPortal({
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('pagehide', onPageHide);
     };
-  }, [demoMode, reportDriverState, acquireWakeLock]);
+  }, [reportDriverState, acquireWakeLock]);
 
   const dispatchGpsPosition = useCallback(
     async (
@@ -344,19 +313,17 @@ export function DriverPortal({
       const targetBus = busRef.current;
       if (!trip || !targetBus) return;
 
-      const isReal = opts.gpsSource === 'device_gps';
       const nowMs = Date.now();
-      // Gently throttle real GPS HTTP POSTs to max ~1 per 1.2s while always letting first fix through
-      if (isReal && !opts.resetTrail && nowMs - lastRealSendRef.current < 1200) {
+      if (!opts.resetTrail && nowMs - lastRealSendRef.current < 1200) {
         return;
       }
-      if (isReal) {
-        lastRealSendRef.current = nowMs;
-      }
+      lastRealSendRef.current = nowMs;
 
-      // 1. Instant authoritative backend broadcast (WS + HTTP POST in Demo Mode)
+      const resolvedSchoolId = trip.schoolId || schoolId || 'school_primary';
+
+      // 1. Instant authoritative backend broadcast (HTTP POST + WS/SSE)
       sendGpsUpdate({
-        schoolId: demoMode ? DEMO_SCHOOL_ID : trip.schoolId,
+        schoolId: resolvedSchoolId,
         busId: targetBus.id,
         tripId: trip.id,
         routeId: trip.routeId,
@@ -366,14 +333,14 @@ export function DriverPortal({
         speedKmh,
         heading,
         status: trip.status === 'scheduled' ? 'in_progress' : trip.status,
-        gpsSource: opts.gpsSource,
+        gpsSource: 'device_gps',
         driverState: document.visibilityState === 'hidden' ? 'background' : 'active',
-        deviceLabel: isReal ? detectDeviceLabel() : 'Simulated Demo Route',
+        deviceLabel: detectDeviceLabel(),
         recordedAt: opts.recordedAt || new Date().toISOString(),
         resetTrail: opts.resetTrail,
       });
 
-      // 2. Throttled persistence + proximity notifications
+      // 2. Throttled Firestore persistence + proximity notifications (when cloud DB connected)
       const forceWrite = typeof opts.nextStopIndex === 'number' || Boolean(opts.resetTrail);
       if (!forceWrite && nowMs - lastDbWriteRef.current < 5000) return;
       lastDbWriteRef.current = nowMs;
@@ -402,33 +369,10 @@ export function DriverPortal({
           studentId: stu.id,
           busId: targetBus.id,
           tripId: trip.id,
-        });
+        }).catch(() => {});
       }
 
       const updatedKeys = Array.from(existingKeys).slice(-78);
-
-      if (demoMode) {
-        await onDemoUpdateBus?.(targetBus.id, {
-          lastLat: lat,
-          lastLng: lng,
-          lastSpeedKmh: speedKmh,
-          lastHeading: heading,
-          lastGpsAt: new Date().toISOString(),
-          activeTripId: trip.id,
-          status: 'in_trip',
-        });
-        await onDemoUpdateTrip?.(trip.id, {
-          currentLat: lat,
-          currentLng: lng,
-          lastSpeedKmh: speedKmh,
-          lastHeading: heading,
-          currentStopIndex:
-            typeof opts.nextStopIndex === 'number' ? opts.nextStopIndex : trip.currentStopIndex ?? 0,
-          notifiedKeys: updatedKeys,
-          lastGpsAt: new Date().toISOString(),
-        });
-        return;
-      }
 
       await updateDoc(doc(db, 'buses', targetBus.id), {
         lastLat: lat,
@@ -439,7 +383,7 @@ export function DriverPortal({
         activeTripId: trip.id,
         status: 'in_trip',
         updatedAt: serverTimestamp(),
-      });
+      }).catch(() => {});
 
       await updateDoc(doc(db, 'trips', trip.id), {
         currentLat: lat,
@@ -451,10 +395,10 @@ export function DriverPortal({
         notifiedKeys: updatedKeys,
         lastGpsAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
-      });
+      }).catch(() => {});
 
       await setDoc(doc(db, 'gps_locations', `gps_${Date.now()}`), {
-        schoolId: DEFAULT_SCHOOL_ID,
+        schoolId: resolvedSchoolId,
         tripId: trip.id,
         busId: targetBus.id,
         driverUid: userUid,
@@ -463,21 +407,13 @@ export function DriverPortal({
         speedKmh,
         heading,
         accuracyMeters: opts.accuracyMeters ?? null,
-        gpsSource: opts.gpsSource,
+        gpsSource: 'device_gps',
         createdAt: serverTimestamp(),
-      });
+      }).catch(() => {});
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [demoMode, students, createNotification, sendGpsUpdate, onDemoUpdateBus, onDemoUpdateTrip, userUid]
+    [schoolId, students, createNotification, sendGpsUpdate, userUid]
   );
-
-  const stopSimulatorIfRunning = useCallback(() => {
-    if (simTimerRef.current !== null) {
-      window.clearInterval(simTimerRef.current);
-      simTimerRef.current = null;
-      setSimulating(false);
-    }
-  }, []);
 
   const stopRealGps = useCallback(
     async (notifyServer = true) => {
@@ -486,26 +422,24 @@ export function DriverPortal({
       await releaseWakeLock();
       setGpsStatus('stopped');
       setWentBackgroundAt(null);
-      if (notifyServer && demoMode && busRef.current) {
+      if (notifyServer && busRef.current) {
         await reportDriverState?.(busRef.current.id, 'stopped', {
           tripId: activeTripRef.current?.id,
-          gpsSource: 'device_gps',
           status: activeTripRef.current?.status || 'in_progress',
         });
       }
-      setStatusMessage('Real Mobile GPS tracking paused.');
+      setStatusMessage('Live Mobile GPS tracking paused.');
     },
-    [demoMode, releaseWakeLock, reportDriverState]
+    [releaseWakeLock, reportDriverState]
   );
 
   const startRealGps = useCallback(() => {
-    stopSimulatorIfRunning();
     setGpsErrorMsg('');
     setGpsStatus('requesting');
     firstRealFixRef.current = true;
     gpsActiveRef.current = true;
     setWentBackgroundAt(null);
-    setStatusMessage('Mobile location permission maangi ja rahi hai...');
+    setStatusMessage('Requesting device location permission...');
 
     void acquireWakeLock();
 
@@ -517,7 +451,7 @@ export function DriverPortal({
         setFixCount((c) => c + 1);
         setGpsStatus(document.visibilityState === 'hidden' ? 'background_paused' : 'active');
         setStatusMessage(
-          `REAL MOBILE GPS LIVE — Lat ${fix.lat.toFixed(6)}, Lng ${fix.lng.toFixed(6)} (±${fix.accuracyMeters ?? '?'} m). Server par real-time me share ho raha hai.`
+          `LIVE MOBILE GPS — Lat ${fix.lat.toFixed(6)}, Lng ${fix.lng.toFixed(6)} (±${fix.accuracyMeters ?? '?'} m). Syncing in real time.`
         );
         const isFirst = firstRealFixRef.current;
         firstRealFixRef.current = false;
@@ -535,18 +469,16 @@ export function DriverPortal({
         if (err.code === 'permission_denied') {
           setPermissionState('denied');
           setGpsStatus('permission_denied');
-          if (demoMode && busRef.current) {
+          if (busRef.current) {
             void reportDriverState?.(busRef.current.id, 'permission_denied', {
               tripId: activeTripRef.current?.id,
-              gpsSource: 'device_gps',
             });
           }
         } else if (err.code === 'position_unavailable') {
           setGpsStatus('position_unavailable');
-          if (demoMode && busRef.current) {
+          if (busRef.current) {
             void reportDriverState?.(busRef.current.id, 'gps_off', {
               tripId: activeTripRef.current?.id,
-              gpsSource: 'device_gps',
             });
           }
         } else if (err.code === 'timeout') {
@@ -559,36 +491,24 @@ export function DriverPortal({
         setStatusMessage(err.message);
       },
     });
-  }, [acquireWakeLock, demoMode, dispatchGpsPosition, releaseWakeLock, reportDriverState, stopSimulatorIfRunning]);
+  }, [acquireWakeLock, dispatchGpsPosition, releaseWakeLock, reportDriverState]);
 
   const handleStartTrip = async (alsoStartRealGps: boolean) => {
     if (!activeTrip || !bus) return;
     setBusy(true);
     setStatusMessage('');
     try {
-      if (demoMode) {
-        await onDemoUpdateTrip?.(activeTrip.id, {
-          status: 'in_progress',
-          startedAt: new Date().toISOString(),
-          currentStopIndex: 0,
-        });
-        await onDemoUpdateBus?.(bus.id, {
-          status: 'in_trip',
-          activeTripId: activeTrip.id,
-        });
-      } else {
-        await updateDoc(doc(db, 'trips', activeTrip.id), {
-          status: 'in_progress',
-          startedAt: serverTimestamp(),
-          currentStopIndex: 0,
-          updatedAt: serverTimestamp(),
-        });
-        await updateDoc(doc(db, 'buses', bus.id), {
-          status: 'in_trip',
-          activeTripId: activeTrip.id,
-          updatedAt: serverTimestamp(),
-        });
-      }
+      await updateDoc(doc(db, 'trips', activeTrip.id), {
+        status: 'in_progress',
+        startedAt: serverTimestamp(),
+        currentStopIndex: 0,
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+      await updateDoc(doc(db, 'buses', bus.id), {
+        status: 'in_trip',
+        activeTripId: activeTrip.id,
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
 
       broadcastEvent({
         type: 'trip:status',
@@ -601,7 +521,7 @@ export function DriverPortal({
       if (alsoStartRealGps) {
         startRealGps();
       } else {
-        setStatusMessage('Trip started. Tap "Start Real Mobile GPS" to broadcast your real phone location.');
+        setStatusMessage('Trip started. Tap "Start Real Mobile GPS" to broadcast your device location.');
       }
     } catch (err) {
       setStatusMessage(err instanceof Error ? err.message : 'Could not start trip.');
@@ -613,39 +533,26 @@ export function DriverPortal({
   const handleEndTrip = async () => {
     if (!activeTrip || !bus) return;
     setBusy(true);
-    stopSimulatorIfRunning();
     gpsActiveRef.current = false;
     locationProviderRef.current?.stopWatching();
     await releaseWakeLock();
     setGpsStatus('stopped');
 
     try {
-      if (demoMode) {
-        await onDemoUpdateTrip?.(activeTrip.id, {
-          status: 'completed',
-          endedAt: new Date().toISOString(),
-        });
-        await onDemoUpdateBus?.(bus.id, {
-          status: 'active',
-          lastSpeedKmh: 0,
-        });
-        await reportDriverState?.(bus.id, 'stopped', {
-          status: 'completed',
-          tripId: activeTrip.id,
-          gpsSource: lastRealFix ? 'device_gps' : 'simulated',
-        });
-      } else {
-        await updateDoc(doc(db, 'trips', activeTrip.id), {
-          status: 'completed',
-          endedAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-        await updateDoc(doc(db, 'buses', bus.id), {
-          status: 'active',
-          lastSpeedKmh: 0,
-          updatedAt: serverTimestamp(),
-        });
-      }
+      await updateDoc(doc(db, 'trips', activeTrip.id), {
+        status: 'completed',
+        endedAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+      await updateDoc(doc(db, 'buses', bus.id), {
+        status: 'active',
+        lastSpeedKmh: 0,
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+      await reportDriverState?.(bus.id, 'stopped', {
+        status: 'completed',
+        tripId: activeTrip.id,
+      });
       broadcastEvent({
         type: 'trip:status',
         busId: bus.id,
@@ -658,67 +565,6 @@ export function DriverPortal({
       setStatusMessage(err instanceof Error ? err.message : 'Could not end trip.');
     } finally {
       setBusy(false);
-    }
-  };
-
-  const handleAdvanceToStop = async (targetIdx: number) => {
-    const target = orderedStops[targetIdx];
-    if (!target || !activeTrip || !bus) return;
-    if (gpsActiveRef.current) {
-      await stopRealGps(false);
-    }
-    setBusy(true);
-    try {
-      const hdg =
-        typeof currentLat === 'number' && typeof currentLng === 'number'
-          ? bearingDegrees(currentLat, currentLng, target.lat, target.lng)
-          : 0;
-      setGpsStatus('simulated');
-      await dispatchGpsPosition(target.lat, target.lng, 24, hdg, {
-        gpsSource: 'simulated',
-        nextStopIndex: targetIdx,
-      });
-      setStatusMessage(
-        `SIMULATED GPS (TEST DATA) — Sent stop location "${target.name}". This is NOT real mobile GPS.`
-      );
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const toggleDemoSimulation = async () => {
-    if (simulating && simTimerRef.current !== null) {
-      stopSimulatorIfRunning();
-      setGpsStatus('idle');
-      setStatusMessage('Simulated GPS paused.');
-      return;
-    }
-    if (!activeTrip || !bus || orderedStops.length === 0) return;
-    if (gpsActiveRef.current) {
-      await stopRealGps(false);
-    }
-    let idx = stopIdx;
-    setSimulating(true);
-    setGpsStatus('simulated');
-    setStatusMessage('SIMULATED · TEST DATA — Auto-moving along sample stops (not real mobile GPS).');
-    const step = () => {
-      idx = (idx + 1) % orderedStops.length;
-      void handleAdvanceToStop(idx);
-    };
-    step();
-    simTimerRef.current = window.setInterval(step, 3000);
-  };
-
-  const handleCopyParentLink = async () => {
-    if (!bus) return;
-    const url = `${window.location.origin}/?demoRole=parent&busId=${encodeURIComponent(bus.id)}`;
-    try {
-      await navigator.clipboard.writeText(url);
-      setCopiedLink(true);
-      window.setTimeout(() => setCopiedLink(false), 3000);
-      setStatusMessage(`Parent Live Link copied! Open it on Phone 2 to track ${bus.busNumber} live.`);
-    } catch {
-      setStatusMessage(`Open this URL on Phone 2: ${url}`);
     }
   };
 
@@ -747,22 +593,13 @@ export function DriverPortal({
 
       if (type === 'delay' || type === 'breakdown') {
         const nextStatus = type === 'delay' ? 'delayed' : 'breakdown';
-        if (demoMode) {
-          await onDemoUpdateTrip?.(activeTrip.id, {
-            status: nextStatus,
-            ...(type === 'delay'
-              ? { delayMinutes: Number(delayMinutes), delayReason: delayReason || 'Traffic congestion (TEST DATA)' }
-              : {}),
-          });
-        } else {
-          await updateDoc(doc(db, 'trips', activeTrip.id), {
-            status: nextStatus,
-            ...(type === 'delay'
-              ? { delayMinutes: Number(delayMinutes), delayReason: delayReason || 'Traffic congestion' }
-              : {}),
-            updatedAt: serverTimestamp(),
-          });
-        }
+        await updateDoc(doc(db, 'trips', activeTrip.id), {
+          status: nextStatus,
+          ...(type === 'delay'
+            ? { delayMinutes: Number(delayMinutes), delayReason: delayReason || 'Traffic congestion' }
+            : {}),
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
       }
 
       const busStudents = students.filter((s) => s.busId === bus.id);
@@ -803,7 +640,7 @@ export function DriverPortal({
       <div className="bg-white border border-slate-200 rounded-xl p-10 text-center">
         <h2 className="font-display text-lg font-semibold text-slate-900">No trip scheduled yet</h2>
         <p className="text-sm text-slate-600 mt-1">
-          Ask the transport administrator to schedule a trip or reset demo data.
+          Ask your school transport administrator to schedule a real trip for your assigned bus.
         </p>
       </div>
     );
@@ -819,8 +656,6 @@ export function DriverPortal({
       ? { label: 'REQUESTING GPS PERMISSION', cls: 'bg-blue-100 text-blue-800 border-blue-200' }
       : gpsStatus === 'background_paused'
       ? { label: 'BACKGROUND — GPS MAY PAUSE', cls: 'bg-amber-100 text-amber-900 border-amber-300' }
-      : gpsStatus === 'simulated'
-      ? { label: 'SIMULATED · TEST DATA', cls: 'bg-amber-100 text-amber-900 border-amber-300' }
       : gpsStatus === 'permission_denied'
       ? { label: 'PERMISSION DENIED', cls: 'bg-red-100 text-red-800 border-red-200' }
       : gpsStatus === 'position_unavailable'
@@ -933,18 +768,18 @@ export function DriverPortal({
         </div>
       </div>
 
-      {/* Real Mobile GPS Telemetry & Two-Phone Live Test Panel */}
+      {/* Real Mobile GPS Telemetry */}
       <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <div className="flex items-center gap-2">
               <Radio className={`w-4 h-4 ${gpsStatus === 'active' ? 'text-emerald-600 animate-pulse' : 'text-slate-500'}`} />
               <h3 className="text-sm font-bold text-slate-900">
-                Real Mobile GPS Live Broadcast (2-Phone Test Ready)
+                Real Mobile GPS Live Broadcast
               </h3>
             </div>
             <p className="text-xs text-slate-600 mt-1">
-              Is phone se asli GPS coordinates (<code className="font-mono text-[11px]">watchPosition</code>) backend server ke through seedhe Parent Dashboard (Phone 2) par bheje jate hain.
+              Live coordinates from your device GPS (<code className="font-mono text-[11px]">watchPosition</code>) stream through the authenticated backend to authorized school roles and parents.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -969,16 +804,6 @@ export function DriverPortal({
                 <Sun className="w-3.5 h-3.5" />
                 Screen Awake ON
               </span>
-            )}
-            {demoMode && (
-              <button
-                type="button"
-                onClick={handleCopyParentLink}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#1D4ED8]/30 bg-blue-50 text-[#1D4ED8] text-xs font-semibold hover:bg-blue-100 cursor-pointer"
-              >
-                {copiedLink ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                {copiedLink ? 'Parent Link Copied!' : 'Copy Parent Live Link'}
-              </button>
             )}
           </div>
         </div>
@@ -1089,7 +914,7 @@ export function DriverPortal({
                 <span className="font-bold">Real GPS Error: </span>
                 {gpsErrorMsg}
                 <div className="text-red-700 mt-0.5">
-                  Fake / simulated GPS ko automatic start nahi kiya gaya hai.
+                  Location access is required for real-time bus tracking. No simulated location will be sent.
                 </div>
               </div>
             </div>
@@ -1116,31 +941,6 @@ export function DriverPortal({
         {statusMessage && (
           <div className="bg-slate-900 text-white text-xs rounded-lg px-3.5 py-2.5">
             {statusMessage}
-          </div>
-        )}
-
-        {demoMode && (
-          <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
-            <div className="flex items-center gap-1.5">
-              <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-              <span>
-                Web browser tracking active-tab mode me chalta hai. Locked-screen tracking ke liye baad me native Android app (Kotlin/Flutter ForegroundService) plug-in ho sakta hai.
-              </span>
-            </div>
-            {activeTrip.status !== 'completed' && (
-              <button
-                type="button"
-                onClick={() => void toggleDemoSimulation()}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold cursor-pointer ${
-                  simulating
-                    ? 'bg-amber-600 text-white border-amber-600'
-                    : 'bg-amber-50 text-amber-900 border-amber-300 hover:bg-amber-100'
-                }`}
-              >
-                <FlaskConical className="w-3.5 h-3.5" />
-                {simulating ? 'Stop Simulated Route (TEST DATA)' : 'Simulate Route (TEST DATA Only)'}
-              </button>
-            )}
           </div>
         )}
       </div>
@@ -1172,46 +972,40 @@ export function DriverPortal({
         <div className="lg:col-span-5 space-y-5">
           <div className="bg-white border border-slate-200 rounded-xl p-5">
             <div className="flex items-center justify-between gap-2">
-              <h3 className="text-sm font-semibold text-slate-900">Sample Route Stops (Optional TEST DATA)</h3>
-              <span className="text-[11px] font-semibold text-amber-700">Simulated only</span>
+              <h3 className="text-sm font-semibold text-slate-900">Assigned Route Stops</h3>
+              <span className="text-[11px] font-medium text-slate-500">{orderedStops.length} stops</span>
             </div>
             <div className="mt-4 divide-y divide-slate-100">
-              {orderedStops.map((stop, idx) => {
-                const isCurrent = idx === stopIdx;
-                const isPassed = idx < stopIdx;
-                return (
-                  <div key={stop.id} className="py-3 flex items-center justify-between gap-3">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="text-xs font-mono font-semibold text-slate-500">{idx + 1}.</span>
-                        <span
-                          className={`text-sm font-medium truncate ${
-                            isCurrent ? 'text-amber-700 font-semibold' : isPassed ? 'text-slate-400' : 'text-slate-900'
-                          }`}
-                        >
-                          {stop.name}
-                        </span>
+              {orderedStops.length === 0 ? (
+                <p className="py-4 text-xs text-slate-500">No stops assigned to this route yet.</p>
+              ) : (
+                orderedStops.map((stop, idx) => {
+                  const isCurrent = idx === stopIdx;
+                  const isPassed = idx < stopIdx;
+                  return (
+                    <div key={stop.id} className="py-3 flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-mono font-semibold text-slate-500">{idx + 1}.</span>
+                          <span
+                            className={`text-sm font-medium truncate ${
+                              isCurrent ? 'text-amber-700 font-semibold' : isPassed ? 'text-slate-400' : 'text-slate-900'
+                            }`}
+                          >
+                            {stop.name}
+                          </span>
+                        </div>
+                        <div className="text-xs text-slate-500 ml-5 mt-0.5 tabular-nums">
+                          {stop.code} · {activeTrip.shift === 'morning' ? stop.scheduledMorningTime : stop.scheduledAfternoonTime}
+                        </div>
                       </div>
-                      <div className="text-xs text-slate-500 ml-5 mt-0.5 tabular-nums">
-                        {stop.code} · {activeTrip.shift === 'morning' ? stop.scheduledMorningTime : stop.scheduledAfternoonTime}
-                      </div>
+                      <span className="text-[11px] font-medium text-slate-500 shrink-0">
+                        {isPassed ? 'Passed' : isCurrent ? 'Current' : 'Upcoming'}
+                      </span>
                     </div>
-                    <button
-                      type="button"
-                      disabled={busy || activeTrip.status === 'completed' || activeTrip.status === 'scheduled'}
-                      onClick={() => handleAdvanceToStop(idx)}
-                      className={`inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors cursor-pointer whitespace-nowrap shrink-0 min-h-[36px] disabled:opacity-40 ${
-                        isCurrent
-                          ? 'bg-amber-600 text-white border-amber-600'
-                          : 'text-slate-700 border-slate-200 hover:bg-slate-50'
-                      }`}
-                    >
-                      <Navigation className="w-3 h-3" />
-                      Test Stop
-                    </button>
-                  </div>
-                );
-              })}
+                  );
+                })
+              )}
             </div>
             <p className="mt-3 text-xs text-slate-500">
               Safety rule: Driver app intentionally omits QR scanning to keep full attention on the road.

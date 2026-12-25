@@ -7,7 +7,7 @@ import {
   Building2,
   BusFront,
   CheckCircle2,
-  Copy,
+  ClipboardList,
   Edit3,
   Eye,
   EyeOff,
@@ -24,6 +24,7 @@ import {
   User as UserIcon,
   Users,
   X,
+  XCircle,
 } from 'lucide-react';
 import {
   Bar,
@@ -36,25 +37,27 @@ import {
   YAxis,
 } from 'recharts';
 import {
+  approveRegistrationRequest,
   bootstrapSuperAdmin,
   createSchoolWithPrincipal,
+  fetchRegistrationRequests,
   fetchSuperAdminOverview,
   fetchSuperAdminStatus,
   fetchSystemAuditLogs,
-  issuePrincipalResetCode,
   loginAsSuperAdmin,
   logoutSession,
+  rejectRegistrationRequest,
   savePlatformSettings,
   updateManagedSchool,
+  updateManagedUser,
   type AuthUser,
   type ManagedSchool,
   type PlatformAuditLogItem,
   type PlatformSettings,
+  type SchoolRegistrationRequestItem,
   type SuperAdminOverview,
 } from '../lib/authClient.ts';
 import { BRAND } from '../config/brand.ts';
-import { DEMO_SUPER_STORAGE_KEY } from '../config/demo.ts';
-import { buildInitialDemoPlatformState, type DemoPlatformState } from '../lib/demoData.ts';
 import { TrackMyBusLogo } from './TrackMyBusLogo.tsx';
 import { ChangePasswordModal } from './ChangePasswordModal.tsx';
 import { LiveBusMap } from './LiveBusMap.tsx';
@@ -62,11 +65,10 @@ import { SchoolBusMapMarker } from './map/SchoolBusMapMarker.tsx';
 import { formatRelativeTime, getGpsFreshness } from '../lib/geo.ts';
 import type { AppSetting, Bus, LiveGpsPacket, Route, Stop } from '../types/models.ts';
 
-type SuperTab = 'overview' | 'schools' | 'reports' | 'settings' | 'audit';
+type SuperTab = 'overview' | 'requests' | 'schools' | 'reports' | 'settings' | 'audit';
 
 interface SuperAdminPortalProps {
   currentUser: AuthUser | null;
-  demoMode?: boolean;
   livePackets?: Record<string, LiveGpsPacket>;
   buses?: Bus[];
   routes?: Route[];
@@ -93,61 +95,15 @@ const PLAN_DEFAULTS = {
 
 const NAV_ITEMS: { id: SuperTab; label: string; icon: typeof LayoutDashboard }[] = [
   { id: 'overview', label: 'Platform Overview', icon: LayoutDashboard },
+  { id: 'requests', label: 'Registration Requests', icon: ClipboardList },
   { id: 'schools', label: 'School Management', icon: Building2 },
   { id: 'reports', label: 'School-Wise Reports', icon: FileBarChart2 },
   { id: 'settings', label: 'Platform & Map Settings', icon: Globe2 },
   { id: 'audit', label: 'System Audit Logs', icon: History },
 ];
 
-function loadDemoPlatformState(): DemoPlatformState {
-  try {
-    const raw = localStorage.getItem(DEMO_SUPER_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as DemoPlatformState;
-      if (parsed && Array.isArray(parsed.schools) && parsed.platformSettings) {
-        return parsed;
-      }
-    }
-  } catch {
-    // Fallback cleanly
-  }
-  return buildInitialDemoPlatformState();
-}
-
-function computeDemoOverview(state: DemoPlatformState): SuperAdminOverview {
-  const totals = state.schools.reduce(
-    (acc, s) => {
-      acc.totalSchools += 1;
-      if (s.status === 'active') acc.activeSchools += 1;
-      acc.totalStudents += s.counts.students;
-      acc.totalBuses += s.counts.buses;
-      acc.totalDrivers += s.counts.drivers;
-      acc.totalConductors += s.counts.conductors;
-      acc.totalRoutes += s.counts.routes;
-      acc.activeTrips += s.counts.activeTrips;
-      acc.openAlerts += s.counts.openAlerts;
-      acc.totalUserAccounts += s.counts.userAccounts;
-      return acc;
-    },
-    {
-      totalSchools: 0,
-      activeSchools: 0,
-      totalStudents: 0,
-      totalBuses: 0,
-      totalDrivers: 0,
-      totalConductors: 0,
-      totalRoutes: 0,
-      activeTrips: 0,
-      openAlerts: 0,
-      totalUserAccounts: 0,
-    }
-  );
-  return { totals, schools: state.schools, platformSettings: state.platformSettings };
-}
-
 export function SuperAdminPortal({
   currentUser,
-  demoMode = false,
   livePackets = {},
   buses = [],
   routes = [],
@@ -158,10 +114,7 @@ export function SuperAdminPortal({
   onLoggedOut,
   onExitToPublicLogin,
 }: SuperAdminPortalProps) {
-  const isSuperAuthed = demoMode || currentUser?.role === 'super_admin';
-  const [demoState, setDemoState] = useState<DemoPlatformState>(() =>
-    demoMode ? loadDemoPlatformState() : buildInitialDemoPlatformState()
-  );
+  const isSuperAuthed = currentUser?.role === 'super_admin';
 
   // Gate state
   const [statusLoading, setStatusLoading] = useState(!isSuperAuthed);
@@ -207,20 +160,16 @@ export function SuperAdminPortal({
     principalName: '',
     principalEmail: '',
     principalUserId: '',
-    principalPassword: generateStrongTempPassword(),
+    principalPassword: '',
     plan: 'standard' as 'starter' | 'standard' | 'enterprise',
   });
   const [showPrincipalPass, setShowPrincipalPass] = useState(false);
 
-  // Revealed one-time credentials card
-  const [revealedCard, setRevealedCard] = useState<{
-    title: string;
-    schoolCode?: string;
-    userId: string;
-    secretLabel: string;
-    secretValue: string;
-    note: string;
-  } | null>(null);
+  // Direct Principal password update modal state (never echoed in plain text)
+  const [passwordSchool, setPasswordSchool] = useState<ManagedSchool | null>(null);
+  const [principalNewPassword, setPrincipalNewPassword] = useState('');
+  const [showPrincipalNewPass, setShowPrincipalNewPass] = useState(false);
+  const [savingPrincipalPass, setSavingPrincipalPass] = useState(false);
 
   // Edit school drawer/modal
   const [editingSchool, setEditingSchool] = useState<ManagedSchool | null>(null);
@@ -249,14 +198,11 @@ export function SuperAdminPortal({
   const [settingsDraft, setSettingsDraft] = useState<PlatformSettings | null>(null);
   const [savingSettings, setSavingSettings] = useState(false);
 
-  useEffect(() => {
-    if (!demoMode) return;
-    try {
-      localStorage.setItem(DEMO_SUPER_STORAGE_KEY, JSON.stringify(demoState));
-    } catch {
-      // ignore storage quota
-    }
-  }, [demoMode, demoState]);
+  // School registration requests state
+  const [requests, setRequests] = useState<SchoolRegistrationRequestItem[]>([]);
+  const [requestBusyId, setRequestBusyId] = useState<string | null>(null);
+  const [requestPlanById, setRequestPlanById] = useState<Record<string, 'starter' | 'standard' | 'enterprise'>>({});
+  const [requestNoteById, setRequestNoteById] = useState<Record<string, string>>({});
 
   useEffect(() => {
     if (isSuperAuthed) return;
@@ -282,12 +228,6 @@ export function SuperAdminPortal({
 
   const loadOverview = useCallback(async () => {
     if (!isSuperAuthed) return;
-    if (demoMode) {
-      const ov = computeDemoOverview(demoState);
-      setOverview(ov);
-      setSettingsDraft(ov.platformSettings);
-      return;
-    }
     setLoadingData(true);
     setError('');
     try {
@@ -299,19 +239,11 @@ export function SuperAdminPortal({
     } finally {
       setLoadingData(false);
     }
-  }, [isSuperAuthed, demoMode, demoState]);
+  }, [isSuperAuthed]);
 
   const loadLogs = useCallback(
     async (schoolFilter = auditSchoolFilter) => {
       if (!isSuperAuthed) return;
-      if (demoMode) {
-        setLogs(
-          schoolFilter
-            ? demoState.auditLogs.filter((l) => l.schoolId === schoolFilter)
-            : demoState.auditLogs
-        );
-        return;
-      }
       try {
         const list = await fetchSystemAuditLogs(schoolFilter || undefined);
         setLogs(list);
@@ -319,24 +251,26 @@ export function SuperAdminPortal({
         setError(err instanceof Error ? err.message : 'Unable to load system audit logs.');
       }
     },
-    [isSuperAuthed, demoMode, demoState.auditLogs, auditSchoolFilter]
+    [isSuperAuthed, auditSchoolFilter]
   );
+
+  const loadRequests = useCallback(async () => {
+    if (!isSuperAuthed) return;
+    try {
+      const list = await fetchRegistrationRequests();
+      setRequests(list);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load school registration requests.');
+    }
+  }, [isSuperAuthed]);
 
   useEffect(() => {
     if (!isSuperAuthed) return;
     void loadOverview();
     void loadLogs('');
+    void loadRequests();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isSuperAuthed, demoMode]);
-
-  const handleCopy = async (text: string, label: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setNotice(`${label} copied to clipboard.`);
-    } catch {
-      setNotice('Please copy the value manually.');
-    }
-  };
+  }, [isSuperAuthed]);
 
   const handleSuperLogin = async (e: FormEvent) => {
     e.preventDefault();
@@ -388,10 +322,6 @@ export function SuperAdminPortal({
   };
 
   const handleLogout = async () => {
-    if (demoMode) {
-      onExitToPublicLogin();
-      return;
-    }
     try {
       await logoutSession();
     } catch {
@@ -399,7 +329,46 @@ export function SuperAdminPortal({
     }
     setOverview(null);
     setLogs([]);
+    setRequests([]);
     onLoggedOut();
+  };
+
+  const handleApproveRequest = async (reqItem: SchoolRegistrationRequestItem) => {
+    setError('');
+    setNotice('');
+    setRequestBusyId(reqItem.requestId);
+    try {
+      const plan = requestPlanById[reqItem.requestId] || 'standard';
+      const note = requestNoteById[reqItem.requestId]?.trim() || undefined;
+      const res = await approveRegistrationRequest(reqItem.requestId, {
+        plan,
+        reviewNote: note,
+      });
+      setNotice(
+        `Approved "${res.school.name}" (${res.school.code}). Principal account "${res.principal.userId}" is now active.`
+      );
+      await Promise.all([loadOverview(), loadLogs(), loadRequests()]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to approve school registration request.');
+    } finally {
+      setRequestBusyId(null);
+    }
+  };
+
+  const handleRejectRequest = async (reqItem: SchoolRegistrationRequestItem) => {
+    setError('');
+    setNotice('');
+    setRequestBusyId(reqItem.requestId);
+    try {
+      const note = requestNoteById[reqItem.requestId]?.trim() || undefined;
+      await rejectRegistrationRequest(reqItem.requestId, note);
+      setNotice(`Rejected registration request for "${reqItem.schoolName}".`);
+      await Promise.all([loadOverview(), loadLogs(), loadRequests()]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to reject school registration request.');
+    } finally {
+      setRequestBusyId(null);
+    }
   };
 
   const handleCreateSchool = async (e: FormEvent) => {
@@ -408,94 +377,26 @@ export function SuperAdminPortal({
     setNotice('');
     setCreatingSchool(true);
     try {
-      if (demoMode) {
-        const now = new Date().toISOString();
-        const plan = schoolForm.plan;
-        const defaults = PLAN_DEFAULTS[plan];
-        const newSchool: ManagedSchool = {
-          schoolId: `demo_sch_${Date.now().toString(36)}`,
-          name: `${schoolForm.name.trim()} [TEST DATA]`,
-          code: schoolForm.code.trim().toUpperCase(),
-          address: schoolForm.address.trim(),
-          city: schoolForm.city.trim(),
-          state: schoolForm.state.trim(),
-          contactNumber: schoolForm.contactNumber.trim(),
-          email: schoolForm.email.trim() || undefined,
-          logoUrl: schoolForm.logoUrl.trim() || undefined,
-          principalName: schoolForm.principalName.trim(),
-          principalEmail: schoolForm.principalEmail.trim(),
-          principalUserId: schoolForm.principalUserId.trim(),
-          status: 'active',
-          campusLat: 28.55,
-          campusLng: 77.2,
-          createdAt: now,
-          updatedAt: now,
-          subscription: {
-            schoolId: `demo_sch_${Date.now().toString(36)}`,
-            plan,
-            status: 'active',
-            maxBuses: defaults.maxBuses,
-            maxStudents: defaults.maxStudents,
-            monthlyFeeInr: defaults.fee,
-            renewalDate: new Date(Date.now() + 180 * 86400000).toISOString().slice(0, 10),
-            updatedAt: now,
-          },
-          counts: { students: 0, parents: 0, buses: 0, drivers: 0, conductors: 0, routes: 0, activeTrips: 0, openAlerts: 0, userAccounts: 1, staff: 0 },
-        };
-        const nextLog: PlatformAuditLogItem = {
-          id: `demo_plog_${Date.now()}`,
-          schoolId: newSchool.schoolId,
-          actorUserId: 'demo.superadmin',
-          actorRole: 'super_admin',
-          action: 'demo_school_created',
-          entityType: 'school',
-          entityId: newSchool.schoolId,
-          summary: `TEST DATA — Registered demo school "${newSchool.name}" (${newSchool.code}).`,
-          createdAt: now,
-        };
-        const nextState: DemoPlatformState = {
-          ...demoState,
-          schools: [newSchool, ...demoState.schools],
-          auditLogs: [nextLog, ...demoState.auditLogs],
-        };
-        setDemoState(nextState);
-        setOverview(computeDemoOverview(nextState));
-        setLogs(auditSchoolFilter ? nextState.auditLogs.filter((l) => l.schoolId === auditSchoolFilter) : nextState.auditLogs);
-        setRevealedCard({
-          title: `Demo school "${newSchool.name}" created [TEST DATA]`,
-          schoolCode: newSchool.code,
-          userId: newSchool.principalUserId,
-          secretLabel: 'Demo Temp Password',
-          secretValue: schoolForm.principalPassword,
-          note: 'Simulated credential preview in Demo Mode only. Nothing is persisted to production auth.',
-        });
-      } else {
-        const res = await createSchoolWithPrincipal({
-          name: schoolForm.name.trim(),
-          code: schoolForm.code.trim().toUpperCase(),
-          address: schoolForm.address.trim(),
-          city: schoolForm.city.trim(),
-          state: schoolForm.state.trim(),
-          contactNumber: schoolForm.contactNumber.trim(),
-          email: schoolForm.email.trim() || undefined,
-          logoUrl: schoolForm.logoUrl.trim() || undefined,
-          principalName: schoolForm.principalName.trim(),
-          principalEmail: schoolForm.principalEmail.trim(),
-          principalUserId: schoolForm.principalUserId.trim(),
-          principalPassword: schoolForm.principalPassword,
-          plan: schoolForm.plan,
-        });
+      const res = await createSchoolWithPrincipal({
+        name: schoolForm.name.trim(),
+        code: schoolForm.code.trim().toUpperCase(),
+        address: schoolForm.address.trim(),
+        city: schoolForm.city.trim(),
+        state: schoolForm.state.trim(),
+        contactNumber: schoolForm.contactNumber.trim(),
+        email: schoolForm.email.trim() || undefined,
+        logoUrl: schoolForm.logoUrl.trim() || undefined,
+        principalName: schoolForm.principalName.trim(),
+        principalEmail: schoolForm.principalEmail.trim(),
+        principalUserId: schoolForm.principalUserId.trim(),
+        principalPassword: schoolForm.principalPassword,
+        plan: schoolForm.plan,
+      });
 
-        setRevealedCard({
-          title: `School "${res.school.name}" registered & Principal login created`,
-          schoolCode: res.school.code,
-          userId: res.principal.userId,
-          secretLabel: 'Principal Temporary Password',
-          secretValue: schoolForm.principalPassword,
-          note: 'Share these credentials securely with the School Principal. The Principal must change their password on first login.',
-        });
-        await Promise.all([loadOverview(), loadLogs()]);
-      }
+      setNotice(
+        `School "${res.school.name}" (${res.school.code}) created with Principal User ID "${res.principal.userId}". Password is stored securely hashed and hidden.`
+      );
+      await Promise.all([loadOverview(), loadLogs()]);
 
       setSchoolForm({
         name: '',
@@ -509,7 +410,7 @@ export function SuperAdminPortal({
         principalName: '',
         principalEmail: '',
         principalUserId: '',
-        principalPassword: generateStrongTempPassword(),
+        principalPassword: '',
         plan: 'standard',
       });
       setShowCreateForm(false);
@@ -550,71 +451,15 @@ export function SuperAdminPortal({
     setError('');
     setNotice('');
     try {
-      if (demoMode) {
-        const now = new Date().toISOString();
-        const nextSchools = demoState.schools.map((s) =>
-          s.schoolId === editingSchool.schoolId
-            ? {
-                ...s,
-                name: editForm.name,
-                code: editForm.code,
-                address: editForm.address,
-                city: editForm.city,
-                state: editForm.state,
-                contactNumber: editForm.contactNumber,
-                email: editForm.email,
-                logoUrl: editForm.logoUrl,
-                principalName: editForm.principalName,
-                principalEmail: editForm.principalEmail,
-                status: editForm.status,
-                updatedAt: now,
-                subscription: {
-                  schoolId: s.schoolId,
-                  plan: editForm.plan,
-                  status: editForm.subscriptionStatus,
-                  maxBuses: Number(editForm.maxBuses),
-                  maxStudents: Number(editForm.maxStudents),
-                  monthlyFeeInr: Number(editForm.monthlyFeeInr),
-                  renewalDate: editForm.renewalDate || s.subscription?.renewalDate || '',
-                  updatedAt: now,
-                },
-              }
-            : s
-        );
-        const nextState: DemoPlatformState = {
-          ...demoState,
-          schools: nextSchools,
-          auditLogs: [
-            {
-              id: `demo_plog_${Date.now()}`,
-              schoolId: editingSchool.schoolId,
-              actorUserId: 'demo.superadmin',
-              actorRole: 'super_admin',
-              action: 'demo_school_updated',
-              entityType: 'school',
-              entityId: editingSchool.schoolId,
-              summary: `TEST DATA — Updated demo school "${editForm.name}".`,
-              createdAt: now,
-            },
-            ...demoState.auditLogs,
-          ],
-        };
-        setDemoState(nextState);
-        setOverview(computeDemoOverview(nextState));
-        setLogs(auditSchoolFilter ? nextState.auditLogs.filter((l) => l.schoolId === auditSchoolFilter) : nextState.auditLogs);
-        setEditingSchool(null);
-        setNotice(`Updated "${editForm.name}" (TEST DATA).`);
-      } else {
-        const updated = await updateManagedSchool(editingSchool.schoolId, {
-          ...editForm,
-          maxBuses: Number(editForm.maxBuses),
-          maxStudents: Number(editForm.maxStudents),
-          monthlyFeeInr: Number(editForm.monthlyFeeInr),
-        });
-        setEditingSchool(null);
-        setNotice(`Updated "${updated.name}" (${updated.status}).`);
-        await Promise.all([loadOverview(), loadLogs()]);
-      }
+      const updated = await updateManagedSchool(editingSchool.schoolId, {
+        ...editForm,
+        maxBuses: Number(editForm.maxBuses),
+        maxStudents: Number(editForm.maxStudents),
+        monthlyFeeInr: Number(editForm.monthlyFeeInr),
+      });
+      setEditingSchool(null);
+      setNotice(`Updated "${updated.name}" (${updated.status}).`);
+      await Promise.all([loadOverview(), loadLogs()]);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update school.');
     } finally {
@@ -627,58 +472,58 @@ export function SuperAdminPortal({
     setError('');
     setNotice('');
     try {
-      if (demoMode) {
-        const nextState: DemoPlatformState = {
-          ...demoState,
-          schools: demoState.schools.map((s) =>
-            s.schoolId === school.schoolId ? { ...s, status: nextStatus, updatedAt: new Date().toISOString() } : s
-          ),
-        };
-        setDemoState(nextState);
-        setOverview(computeDemoOverview(nextState));
-        setNotice(`"${school.name}" set to ${nextStatus} (TEST DATA).`);
-      } else {
-        await updateManagedSchool(school.schoolId, { status: nextStatus });
-        setNotice(
-          nextStatus === 'active'
-            ? `"${school.name}" reactivated.`
-            : `"${school.name}" deactivated and all active school sessions revoked.`
-        );
-        await Promise.all([loadOverview(), loadLogs()]);
-      }
+      await updateManagedSchool(school.schoolId, { status: nextStatus });
+      setNotice(
+        nextStatus === 'active'
+          ? `"${school.name}" reactivated.`
+          : `"${school.name}" deactivated and all active school sessions revoked.`
+      );
+      await Promise.all([loadOverview(), loadLogs()]);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update school status.');
     }
   };
 
-  const handleIssuePrincipalReset = async (school: ManagedSchool) => {
+  const openPrincipalPasswordModal = (school: ManagedSchool) => {
     setError('');
     setNotice('');
+    setPasswordSchool(school);
+    setPrincipalNewPassword('');
+    setShowPrincipalNewPass(false);
+  };
+
+  const closePrincipalPasswordModal = () => {
+    setPasswordSchool(null);
+    setPrincipalNewPassword('');
+    setShowPrincipalNewPass(false);
+  };
+
+  const handleSetPrincipalPassword = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!passwordSchool) return;
+    setError('');
+    setNotice('');
+    if (principalNewPassword.length < 8) {
+      setError('Password must be at least 8 characters.');
+      return;
+    }
+    setSavingPrincipalPass(true);
     try {
-      if (demoMode) {
-        const fakeCode = `DEMO-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
-        setRevealedCard({
-          title: `Simulated Principal reset code for "${school.name}" [TEST DATA]`,
-          schoolCode: school.code,
-          userId: school.principalUserId,
-          secretLabel: 'Demo Reset Code',
-          secretValue: fakeCode,
-          note: 'TEST DATA — In Demo Mode, no login or OTP is required.',
-        });
-      } else {
-        const res = await issuePrincipalResetCode(school.schoolId);
-        setRevealedCard({
-          title: `One-time Principal reset code for "${school.name}"`,
-          schoolCode: school.code,
-          userId: res.userId,
-          secretLabel: 'Reset Code (valid 15 min)',
-          secretValue: res.resetCode,
-          note: 'Share this single-use code with the Principal to reset their password on the normal TrackMyBus login screen.',
-        });
-        await loadLogs();
-      }
+      await updateManagedUser(passwordSchool.principalUserId, {
+        newPassword: principalNewPassword,
+        mustChangePassword: false,
+      });
+      const updatedUserId = passwordSchool.principalUserId;
+      const updatedSchoolName = passwordSchool.name;
+      closePrincipalPasswordModal();
+      setNotice(
+        `Password updated securely for Principal "${updatedUserId}" (${updatedSchoolName}). Stored hashed; active sessions revoked.`
+      );
+      await loadLogs();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not issue Principal reset code.');
+      setError(err instanceof Error ? err.message : 'Could not update Principal password.');
+    } finally {
+      setSavingPrincipalPass(false);
     }
   };
 
@@ -689,23 +534,11 @@ export function SuperAdminPortal({
     setError('');
     setNotice('');
     try {
-      if (demoMode) {
-        const saved = { ...settingsDraft, updatedAt: new Date().toISOString() };
-        const nextState: DemoPlatformState = {
-          ...demoState,
-          platformSettings: saved,
-        };
-        setDemoState(nextState);
-        setOverview(computeDemoOverview(nextState));
-        setSettingsDraft(saved);
-        setNotice('Demo global platform settings updated locally (TEST DATA).');
-      } else {
-        const saved = await savePlatformSettings(settingsDraft);
-        setSettingsDraft(saved);
-        setOverview((prev) => (prev ? { ...prev, platformSettings: saved } : prev));
-        setNotice('Global platform and map provider settings saved.');
-        await loadLogs();
-      }
+      const saved = await savePlatformSettings(settingsDraft);
+      setSettingsDraft(saved);
+      setOverview((prev) => (prev ? { ...prev, platformSettings: saved } : prev));
+      setNotice('Global platform and map provider settings saved.');
+      await loadLogs();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save platform settings.');
     } finally {
@@ -1024,19 +857,35 @@ export function SuperAdminPortal({
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
+            const pendingCount =
+              item.id === 'requests'
+                ? overview?.totals.pendingRegistrationRequests ??
+                  requests.filter((r) => r.status === 'pending').length
+                : 0;
             return (
               <button
                 key={item.id}
                 type="button"
                 onClick={() => setActiveTab(item.id)}
-                className={`w-full flex items-center gap-2.5 px-3 py-2 text-sm font-medium rounded-lg transition-colors cursor-pointer ${
+                className={`w-full flex items-center justify-between gap-2 px-3 py-2 text-sm font-medium rounded-lg transition-colors cursor-pointer ${
                   active
                     ? 'bg-[#1D4ED8] text-white'
                     : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
                 }`}
               >
-                <Icon className="w-4 h-4 shrink-0" />
-                <span className="truncate">{item.label}</span>
+                <span className="flex items-center gap-2.5 min-w-0">
+                  <Icon className="w-4 h-4 shrink-0" />
+                  <span className="truncate">{item.label}</span>
+                </span>
+                {pendingCount > 0 && (
+                  <span
+                    className={`px-1.5 py-0.5 text-[10px] font-bold rounded ${
+                      active ? 'bg-white text-[#1D4ED8]' : 'bg-amber-100 text-amber-800'
+                    }`}
+                  >
+                    {pendingCount}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -1046,39 +895,37 @@ export function SuperAdminPortal({
           <div className="flex items-center justify-between gap-2">
             <div className="min-w-0">
               <div className="text-xs font-semibold text-slate-900 truncate">
-                {currentUser?.displayName || 'Demo Platform Owner'}
+                {currentUser?.displayName || 'Platform Owner'}
               </div>
               <div className="text-[11px] text-slate-500 font-mono truncate">
-                {currentUser?.userId || 'demo.superadmin'}
+                {currentUser?.userId || 'superadmin'}
               </div>
             </div>
             <button
               type="button"
               onClick={handleLogout}
               className="p-2 text-slate-500 hover:text-red-600 rounded-lg hover:bg-red-50 cursor-pointer"
-              title={demoMode ? 'Switch Role' : 'Logout'}
-              aria-label={demoMode ? 'Switch Role' : 'Logout'}
+              title="Logout"
+              aria-label="Logout"
             >
               <LogOut className="w-4 h-4" />
             </button>
           </div>
-          {!demoMode && (
-            <button
-              type="button"
-              onClick={() => setShowChangePassword(true)}
-              className="w-full flex items-center justify-center gap-1.5 px-3 py-1.5 text-[11px] font-medium text-slate-600 bg-slate-50 border border-slate-200 rounded-lg hover:bg-slate-100 cursor-pointer"
-            >
-              <KeyRound className="w-3 h-3" />
-              Change Password
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => setShowChangePassword(true)}
+            className="w-full flex items-center justify-center gap-1.5 px-3 py-1.5 text-[11px] font-medium text-slate-600 bg-slate-50 border border-slate-200 rounded-lg hover:bg-slate-100 cursor-pointer"
+          >
+            <KeyRound className="w-3 h-3" />
+            Change Password
+          </button>
           <button
             type="button"
             onClick={onExitToPublicLogin}
             className="w-full flex items-center justify-center gap-1.5 px-3 py-1.5 text-[11px] font-medium text-[#1D4ED8] bg-blue-50/70 border border-blue-100 rounded-lg hover:bg-blue-50 cursor-pointer"
           >
             <ArrowLeft className="w-3 h-3" />
-            {demoMode ? 'Switch Demo Role' : 'Public School Login'}
+            Public School Login
           </button>
         </div>
       </aside>
@@ -1102,6 +949,7 @@ export function SuperAdminPortal({
               onClick={() => {
                 void loadOverview();
                 void loadLogs();
+                void loadRequests();
               }}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
             >
@@ -1120,37 +968,39 @@ export function SuperAdminPortal({
 
         {/* Mobile Tab Strip */}
         <div className="lg:hidden bg-white border-b border-slate-200 px-3 py-2 flex gap-1.5 overflow-x-auto">
-          {NAV_ITEMS.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => setActiveTab(item.id)}
-              className={`px-3 py-1.5 text-xs font-semibold rounded-lg whitespace-nowrap cursor-pointer ${
-                activeTab === item.id
-                  ? 'bg-[#1D4ED8] text-white'
-                  : 'bg-slate-100 text-slate-700'
-              }`}
-            >
-              {item.label}
-            </button>
-          ))}
+          {NAV_ITEMS.map((item) => {
+            const pendingCount =
+              item.id === 'requests'
+                ? overview?.totals.pendingRegistrationRequests ??
+                  requests.filter((r) => r.status === 'pending').length
+                : 0;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActiveTab(item.id)}
+                className={`px-3 py-1.5 text-xs font-semibold rounded-lg whitespace-nowrap cursor-pointer inline-flex items-center gap-1.5 ${
+                  activeTab === item.id
+                    ? 'bg-[#1D4ED8] text-white'
+                    : 'bg-slate-100 text-slate-700'
+                }`}
+              >
+                <span>{item.label}</span>
+                {pendingCount > 0 && (
+                  <span
+                    className={`px-1.5 py-0.5 text-[10px] font-bold rounded ${
+                      activeTab === item.id ? 'bg-white text-[#1D4ED8]' : 'bg-amber-200 text-amber-900'
+                    }`}
+                  >
+                    {pendingCount}
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </div>
 
         <main className="flex-1 p-4 lg:p-8 max-w-[1440px] w-full mx-auto space-y-6">
-          {demoMode && (
-            <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-2.5 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <span className="font-bold">DEMO MODE · TEST DATA</span> — Authentication is temporarily disabled for testing. All schools, metrics, and audit entries are synthetic browser demo data.
-              </div>
-              <button
-                type="button"
-                onClick={onExitToPublicLogin}
-                className="px-3 py-1 rounded-lg bg-white border border-amber-300 text-amber-900 font-semibold hover:bg-amber-100 cursor-pointer"
-              >
-                Switch Role
-              </button>
-            </div>
-          )}
           {error && (
             <div className="flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700">
               <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
@@ -1171,69 +1021,6 @@ export function SuperAdminPortal({
               >
                 Dismiss
               </button>
-            </div>
-          )}
-
-          {/* One-Time Revealed Credentials / Reset Code Card */}
-          {revealedCard && (
-            <div className="rounded-2xl border border-blue-200 bg-blue-50/80 p-5 space-y-3">
-              <div className="flex items-start justify-between gap-3">
-                <div>
-                  <div className="text-sm font-bold text-[#1E3A8A]">{revealedCard.title}</div>
-                  <p className="text-xs text-blue-800 mt-0.5">{revealedCard.note}</p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setRevealedCard(null)}
-                  className="text-xs font-semibold text-blue-700 hover:text-[#1E3A8A] cursor-pointer"
-                >
-                  Dismiss
-                </button>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                {revealedCard.schoolCode && (
-                  <div className="rounded-xl bg-white border border-blue-200 px-3.5 py-2.5">
-                    <div className="text-[11px] text-slate-500">School Code</div>
-                    <div className="text-sm font-mono font-bold text-slate-900">
-                      {revealedCard.schoolCode}
-                    </div>
-                  </div>
-                )}
-                <div className="rounded-xl bg-white border border-blue-200 px-3.5 py-2.5 flex items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="text-[11px] text-slate-500">Principal User ID</div>
-                    <div className="text-sm font-mono font-bold text-slate-900 truncate">
-                      {revealedCard.userId}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => handleCopy(revealedCard.userId, 'Principal User ID')}
-                    className="p-1.5 text-slate-500 hover:text-[#1D4ED8] cursor-pointer"
-                    aria-label="Copy User ID"
-                  >
-                    <Copy className="w-4 h-4" />
-                  </button>
-                </div>
-                <div className="rounded-xl bg-white border border-blue-200 px-3.5 py-2.5 flex items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="text-[11px] text-slate-500">{revealedCard.secretLabel}</div>
-                    <div className="text-sm font-mono font-bold text-[#1D4ED8] truncate">
-                      {revealedCard.secretValue}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      handleCopy(revealedCard.secretValue, revealedCard.secretLabel)
-                    }
-                    className="p-1.5 text-slate-500 hover:text-[#1D4ED8] cursor-pointer"
-                    aria-label="Copy secret"
-                  >
-                    <Copy className="w-4 h-4" />
-                  </button>
-                </div>
-              </div>
             </div>
           )}
 
@@ -1586,6 +1373,192 @@ export function SuperAdminPortal({
             </>
           )}
 
+          {/* SCHOOL REGISTRATION REQUESTS TAB */}
+          {activeTab === 'requests' && (
+            <div className="space-y-6">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="font-display text-base font-bold text-[#1E3A8A]">
+                    Pending & Reviewed School Registrations
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Approve verified schools to activate their isolated workspace and Principal login immediately.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void loadRequests()}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Refresh Requests
+                </button>
+              </div>
+
+              {requests.length === 0 ? (
+                <div className="rounded-2xl bg-white border border-slate-200 p-10 text-center space-y-2">
+                  <ClipboardList className="w-8 h-8 text-slate-300 mx-auto" />
+                  <div className="text-sm font-semibold text-slate-800">
+                    No school registration requests yet
+                  </div>
+                  <p className="text-xs text-slate-500 max-w-md mx-auto">
+                    When a school submits the public registration form on the login screen, it will appear here for Super Admin verification and approval.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  {requests.map((reqItem) => {
+                    const isBusy = requestBusyId === reqItem.requestId;
+                    const selectedPlan = requestPlanById[reqItem.requestId] || 'standard';
+                    const reviewNote = requestNoteById[reqItem.requestId] || '';
+                    return (
+                      <div
+                        key={reqItem.requestId}
+                        className="rounded-2xl bg-white border border-slate-200 p-5 space-y-4"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-3">
+                          <div className="space-y-1">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <h3 className="text-sm font-bold text-slate-900">
+                                {reqItem.schoolName}
+                              </h3>
+                              <span className="font-mono text-[11px] font-semibold px-2 py-0.5 rounded bg-slate-100 text-slate-700">
+                                {reqItem.schoolCode}
+                              </span>
+                              <span
+                                className={`text-[11px] font-semibold px-2 py-0.5 rounded uppercase ${
+                                  reqItem.status === 'pending'
+                                    ? 'bg-amber-100 text-amber-800'
+                                    : reqItem.status === 'approved'
+                                      ? 'bg-emerald-100 text-emerald-800'
+                                      : 'bg-red-100 text-red-700'
+                                }`}
+                              >
+                                {reqItem.status}
+                              </span>
+                            </div>
+                            <p className="text-xs text-slate-500">
+                              {reqItem.address}, {reqItem.city}, {reqItem.state}
+                            </p>
+                          </div>
+                          <div className="text-[11px] text-slate-400">
+                            Submitted {formatRelativeTime(reqItem.createdAt)}
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs bg-slate-50 rounded-xl p-3 border border-slate-100">
+                          <div>
+                            <span className="text-slate-400 block text-[10px] uppercase font-semibold">
+                              Principal Name
+                            </span>
+                            <span className="font-semibold text-slate-800">
+                              {reqItem.principalName}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-slate-400 block text-[10px] uppercase font-semibold">
+                              Principal User ID
+                            </span>
+                            <span className="font-mono font-semibold text-slate-800">
+                              {reqItem.principalUserId}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-slate-400 block text-[10px] uppercase font-semibold">
+                              Principal Email
+                            </span>
+                            <span className="text-slate-700 break-all">
+                              {reqItem.principalEmail}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-slate-400 block text-[10px] uppercase font-semibold">
+                              Contact Phone
+                            </span>
+                            <span className="text-slate-700">{reqItem.contactNumber}</span>
+                          </div>
+                        </div>
+
+                        {reqItem.status === 'pending' ? (
+                          <div className="flex flex-wrap items-end gap-3 pt-1">
+                            <div>
+                              <label className="block text-[10px] font-semibold uppercase text-slate-500 mb-1">
+                                Assign Plan
+                              </label>
+                              <select
+                                value={selectedPlan}
+                                onChange={(e) =>
+                                  setRequestPlanById((prev) => ({
+                                    ...prev,
+                                    [reqItem.requestId]: e.target.value as
+                                      | 'starter'
+                                      | 'standard'
+                                      | 'enterprise',
+                                  }))
+                                }
+                                className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs"
+                              >
+                                <option value="starter">Starter (5 buses / 250 students)</option>
+                                <option value="standard">Standard (20 buses / 1200 students)</option>
+                                <option value="enterprise">Enterprise (100 buses / 10000 students)</option>
+                              </select>
+                            </div>
+                            <div className="flex-1 min-w-[200px]">
+                              <label className="block text-[10px] font-semibold uppercase text-slate-500 mb-1">
+                                Review Note (optional)
+                              </label>
+                              <input
+                                type="text"
+                                value={reviewNote}
+                                onChange={(e) =>
+                                  setRequestNoteById((prev) => ({
+                                    ...prev,
+                                    [reqItem.requestId]: e.target.value,
+                                  }))
+                                }
+                                placeholder="Verification remark or rejection reason..."
+                                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs"
+                              />
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void handleApproveRequest(reqItem)}
+                                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-semibold text-xs px-4 py-2 cursor-pointer"
+                              >
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                                {isBusy ? 'Working...' : 'Approve & Activate'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void handleRejectRequest(reqItem)}
+                                className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 disabled:opacity-60 text-red-700 font-semibold text-xs px-3.5 py-2 cursor-pointer"
+                              >
+                                <XCircle className="w-3.5 h-3.5" />
+                                Reject
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="text-xs text-slate-500 flex flex-wrap items-center gap-3">
+                            <span>
+                              Reviewed {reqItem.reviewedAt ? formatRelativeTime(reqItem.reviewedAt) : 'recently'}
+                            </span>
+                            {reqItem.reviewNote && (
+                              <span className="italic text-slate-600">"{reqItem.reviewNote}"</span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
           {/* SCHOOL MANAGEMENT TAB */}
           {activeTab === 'schools' && (
             <div className="space-y-6">
@@ -1934,10 +1907,10 @@ export function SuperAdminPortal({
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => handleIssuePrincipalReset(s)}
+                                  onClick={() => openPrincipalPasswordModal(s)}
                                   className="px-2.5 py-1 rounded-md border border-slate-200 text-slate-700 hover:bg-blue-50 hover:text-[#1D4ED8] font-medium cursor-pointer"
                                 >
-                                  Reset Principal
+                                  Set Password
                                 </button>
                                 <button
                                   type="button"
@@ -2582,6 +2555,84 @@ export function SuperAdminPortal({
                   className="px-5 py-2 rounded-xl bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs font-semibold disabled:opacity-60 cursor-pointer"
                 >
                   {editSaving ? 'Saving...' : 'Save Changes'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Set Principal Password Modal */}
+      {passwordSchool && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white border border-slate-200 p-6 shadow-xl space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="font-display text-base font-bold text-slate-900">
+                  Set Principal Password
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {passwordSchool.name} ·{' '}
+                  <span className="font-mono font-semibold text-slate-700">
+                    {passwordSchool.principalUserId}
+                  </span>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={closePrincipalPasswordModal}
+                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                aria-label="Close modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <p className="text-xs text-slate-600 leading-relaxed">
+              Enter a new password for this Principal account. It will be saved strictly as a salted scrypt hash and never displayed again. Active sessions for this account will be revoked immediately.
+            </p>
+
+            <form onSubmit={handleSetPrincipalPassword} className="space-y-4">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  New Password
+                </label>
+                <div className="relative">
+                  <input
+                    type={showPrincipalNewPass ? 'text' : 'password'}
+                    required
+                    minLength={8}
+                    value={principalNewPassword}
+                    onChange={(e) => setPrincipalNewPassword(e.target.value)}
+                    placeholder="Minimum 8 characters"
+                    autoComplete="new-password"
+                    className="w-full rounded-xl border border-slate-300 pl-3.5 pr-10 py-2.5 text-sm font-mono focus:border-[#1D4ED8] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPrincipalNewPass((v) => !v)}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                    aria-label={showPrincipalNewPass ? 'Hide password' : 'Show password'}
+                  >
+                    {showPrincipalNewPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={closePrincipalPasswordModal}
+                  className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingPrincipalPass}
+                  className="px-5 py-2 rounded-xl bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs font-semibold disabled:opacity-60 cursor-pointer"
+                >
+                  {savingPrincipalPass ? 'Saving...' : 'Update Password'}
                 </button>
               </div>
             </form>

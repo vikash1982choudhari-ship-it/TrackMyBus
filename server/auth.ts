@@ -3,11 +3,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import { z } from 'zod';
+import {
+  ensureSuperAdminInFirebaseAuth,
+  getLastFirebaseAuthSyncResult,
+} from './firebaseAuth.ts';
 
 export type AuthRole =
   | 'super_admin'
   | 'principal'
   | 'admin'
+  | 'teacher'
   | 'driver'
   | 'conductor'
   | 'school_staff'
@@ -22,6 +27,7 @@ export interface StoredAuthAccount {
   passwordSalt: string; // base64 16-byte random salt
   passwordHash: string; // base64 64-byte scrypt key
   status: 'active' | 'suspended';
+  firebaseUid?: string;
   linkedEntityId?: string;
   email?: string;
   phone?: string;
@@ -34,6 +40,68 @@ export interface StoredAuthAccount {
   updatedAt: string;
 }
 
+export const ROLE_PERMISSIONS: Record<AuthRole, string[]> = {
+  super_admin: [
+    'platform:manage',
+    'schools:create',
+    'schools:manage',
+    'principals:create',
+    'settings:platform',
+    'audit:platform',
+    'users:manage_all',
+  ],
+  principal: [
+    'school:manage',
+    'users:manage_school',
+    'fleet:manage',
+    'students:manage',
+    'attendance:manage',
+    'alerts:manage',
+    'maps:view_school',
+    'audit:school',
+  ],
+  admin: [
+    'school:manage',
+    'users:manage_school',
+    'fleet:manage',
+    'students:manage',
+    'attendance:manage',
+    'alerts:manage',
+    'maps:view_school',
+    'audit:school',
+  ],
+  teacher: [
+    'students:view_school',
+    'attendance:view_school',
+    'maps:view_school',
+  ],
+  driver: [
+    'bus:view_assigned',
+    'trip:update_assigned',
+    'gps:broadcast_assigned',
+    'alerts:create_assigned',
+  ],
+  conductor: [
+    'bus:view_assigned',
+    'trip:view_assigned',
+    'qr:scan_assigned',
+    'attendance:record_assigned',
+    'alerts:create_assigned',
+  ],
+  school_staff: [
+    'bus:view_school',
+    'qr:scan_gate',
+    'attendance:record_gate',
+    'alerts:create_school',
+  ],
+  parent: [
+    'children:view_linked',
+    'bus:view_linked',
+    'attendance:view_linked',
+    'notifications:view_linked',
+  ],
+};
+
 export interface PublicAuthUser {
   userId: string;
   displayName: string;
@@ -42,7 +110,9 @@ export interface PublicAuthUser {
   schoolName?: string;
   schoolCode?: string;
   schoolLogoUrl?: string;
+  permissions: string[];
   status: 'active' | 'suspended';
+  firebaseUid?: string;
   linkedEntityId?: string;
   email?: string;
   phone?: string;
@@ -76,9 +146,23 @@ export interface StoredSession {
   expiresAt: number;
 }
 
+export interface RetiredUserRecord {
+  userId: string; // normalized lowercase permanently retired ID
+  displayUserId: string;
+  displayName: string;
+  role: AuthRole;
+  schoolId: string;
+  linkedEntityId?: string;
+  deletedAt: string;
+  deletedByUserId: string;
+  deletedByRole: AuthRole;
+  childRecordsPreserved?: boolean;
+}
+
 interface AuthStoreData {
   version: number;
   accounts: Record<string, StoredAuthAccount>;
+  retiredUserIds: Record<string, RetiredUserRecord>;
   auditLogs: PlatformAuditLog[];
 }
 
@@ -108,8 +192,8 @@ const STORE_PATH = path.resolve(DATA_DIR, 'auth-store.json');
 const DUMMY_SALT = crypto.randomBytes(16).toString('base64');
 let dummyHashPromise: Promise<Buffer> | null = null;
 
-const SCHOOL_ROLES = ['principal', 'admin', 'driver', 'conductor', 'school_staff', 'parent'] as const;
-const SCHOOL_ADMIN_CREATABLE_ROLES = ['admin', 'driver', 'conductor', 'school_staff', 'parent'] as const;
+const SCHOOL_ROLES = ['principal', 'admin', 'teacher', 'driver', 'conductor', 'school_staff', 'parent'] as const;
+const SCHOOL_ADMIN_CREATABLE_ROLES = ['admin', 'teacher', 'driver', 'conductor', 'school_staff', 'parent'] as const;
 const ALL_ROLES = ['super_admin', ...SCHOOL_ROLES] as const;
 
 const ROLE_ENUM = z.enum(ALL_ROLES);
@@ -131,13 +215,6 @@ export const PASSWORD_SCHEMA = z
   .string()
   .min(8, 'Password must be at least 8 characters.')
   .max(128, 'Password is too long.');
-
-const bootstrapSchema = z.object({
-  userId: USER_ID_SCHEMA,
-  displayName: z.string().trim().min(2).max(120),
-  password: PASSWORD_SCHEMA,
-  email: z.string().trim().email().max(120).optional().or(z.literal('')),
-});
 
 const loginSchema = z.object({
   userId: USER_ID_SCHEMA,
@@ -188,7 +265,7 @@ const rateBuckets = new Map<string, number[]>();
 function ensureStoreLoaded(): AuthStoreData {
   try {
     if (!fs.existsSync(STORE_PATH)) {
-      return { version: 2, accounts: {}, auditLogs: [] };
+      return { version: 3, accounts: {}, retiredUserIds: {}, auditLogs: [] };
     }
     const raw = fs.readFileSync(STORE_PATH, 'utf8');
     const parsed = JSON.parse(raw) as Partial<AuthStoreData>;
@@ -197,19 +274,28 @@ function ensureStoreLoaded(): AuthStoreData {
       for (const [k, v] of Object.entries(parsed.accounts)) {
         accounts[k] = {
           ...v,
-          schoolId: v.schoolId || (v.role === 'super_admin' ? 'platform' : 'sch_dps_noida'),
+          schoolId: v.schoolId || (v.role === 'super_admin' ? 'platform' : 'school_primary'),
         };
       }
     }
+    const retiredUserIds: Record<string, RetiredUserRecord> = {};
+    if (parsed.retiredUserIds && typeof parsed.retiredUserIds === 'object') {
+      for (const [k, v] of Object.entries(parsed.retiredUserIds)) {
+        if (v && typeof v.userId === 'string') {
+          retiredUserIds[k.trim().toLowerCase()] = v;
+        }
+      }
+    }
     return {
-      version: 2,
+      version: 3,
       accounts,
+      retiredUserIds,
       auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
     };
   } catch (err) {
     console.error('Failed to read auth store:', err instanceof Error ? err.message : 'unknown');
   }
-  return { version: 2, accounts: {}, auditLogs: [] };
+  return { version: 3, accounts: {}, retiredUserIds: {}, auditLogs: [] };
 }
 
 let store: AuthStoreData = ensureStoreLoaded();
@@ -252,12 +338,72 @@ function getEnvAdminPasscode(): string {
   return (process.env.ADMIN_BOOTSTRAP_PASSCODE || '').trim();
 }
 
-function getEnvSuperAdminUserId(): string {
-  return (process.env.SUPER_ADMIN_USER_ID || 'superadmin').trim().toLowerCase();
+function getEnvSuperAdminRawUserId(): string {
+  return (process.env.SUPER_ADMIN_USER_ID || '').trim();
 }
 
-function getEnvSuperAdminPasscode(): string {
-  return (process.env.SUPER_ADMIN_PASSCODE || '').trim();
+function getEnvSuperAdminUserId(): string {
+  return getEnvSuperAdminRawUserId().toLowerCase();
+}
+
+function getEnvSuperAdminPassword(): string {
+  return (process.env.SUPER_ADMIN_PASSWORD || process.env.SUPER_ADMIN_PASSCODE || '').trim();
+}
+
+export async function ensureEnvSuperAdminSynced(): Promise<void> {
+  const rawId = getEnvSuperAdminRawUserId();
+  const envId = rawId.toLowerCase();
+  const envPassword = getEnvSuperAdminPassword();
+  if (!envId || !envPassword) {
+    return;
+  }
+
+  const existing = store.accounts[envId];
+  let needsLocalUpdate =
+    !existing ||
+    existing.role !== 'super_admin' ||
+    existing.status !== 'active' ||
+    existing.schoolId !== 'platform';
+  if (!needsLocalUpdate && existing) {
+    if (!existing.passwordSalt || !existing.passwordHash) {
+      needsLocalUpdate = true;
+    } else {
+      const matches = await verifyPassword(envPassword, existing.passwordSalt, existing.passwordHash);
+      if (!matches) needsLocalUpdate = true;
+    }
+  }
+
+  const fbResult = await ensureSuperAdminInFirebaseAuth(rawId, envPassword);
+  if (fbResult.synced && fbResult.firebaseUid) {
+    if (existing?.firebaseUid !== fbResult.firebaseUid) {
+      needsLocalUpdate = true;
+    }
+  } else if (fbResult.errorCode) {
+    console.warn(`[Auth] Firebase Auth Super Admin sync incomplete (${fbResult.errorCode}): ${fbResult.errorMessage}`);
+  }
+
+  if (!needsLocalUpdate) return;
+
+  const { salt, hash } = await hashPassword(envPassword);
+  const nowIso = new Date().toISOString();
+  store.accounts[envId] = {
+    userId: envId,
+    displayUserId: rawId,
+    displayName: existing?.displayName || 'TrackMyBus Platform Owner',
+    role: 'super_admin',
+    schoolId: 'platform',
+    passwordSalt: salt,
+    passwordHash: hash,
+    status: 'active',
+    firebaseUid: fbResult.synced && fbResult.firebaseUid ? fbResult.firebaseUid : existing?.firebaseUid,
+    email: existing?.email,
+    phone: existing?.phone,
+    mustChangePassword: false,
+    lastLoginAt: existing?.lastLoginAt,
+    createdAt: existing?.createdAt || nowIso,
+    updatedAt: nowIso,
+  };
+  persistStore();
 }
 
 function hashToken(rawToken: string): string {
@@ -323,7 +469,9 @@ export function toPublicUser(acc: StoredAuthAccount): PublicAuthUser {
     schoolName: school?.name,
     schoolCode: school?.code,
     schoolLogoUrl: school?.logoUrl,
+    permissions: ROLE_PERMISSIONS[acc.role] || [],
     status: acc.status,
+    firebaseUid: acc.firebaseUid || undefined,
     linkedEntityId: acc.linkedEntityId || undefined,
     email: acc.email || undefined,
     phone: acc.phone || undefined,
@@ -336,19 +484,7 @@ export function toPublicUser(acc: StoredAuthAccount): PublicAuthUser {
   };
 }
 
-function hasAnySuperAdminAccount(): boolean {
-  return Object.values(store.accounts).some(
-    (a) => a.role === 'super_admin' && a.status === 'active'
-  );
-}
-
-function hasAnySchoolAdminAccount(): boolean {
-  return Object.values(store.accounts).some(
-    (a) => (a.role === 'admin' || a.role === 'principal') && a.status === 'active'
-  );
-}
-
-function checkRateLimit(bucketKey: string): { allowed: boolean; retryAfterSec: number } {
+export function checkRateLimit(bucketKey: string): { allowed: boolean; retryAfterSec: number } {
   const now = Date.now();
   const cutoff = now - RATE_WINDOW_MS;
   const existing = (rateBuckets.get(bucketKey) || []).filter((ts) => ts > cutoff);
@@ -426,7 +562,10 @@ function verifyCsrfIfCookieAuth(req: Request, usedCookie: boolean): boolean {
   }
 }
 
-function extractSessionToken(req: Request): { token: string | null; usedCookie: boolean } {
+function extractSessionToken(
+  req: Request,
+  allowQueryToken = false
+): { token: string | null; usedCookie: boolean } {
   const authHeader = req.headers.authorization;
   if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
     const token = authHeader.slice(7).trim();
@@ -435,6 +574,9 @@ function extractSessionToken(req: Request): { token: string | null; usedCookie: 
   const cookies = parseCookies(req.headers.cookie);
   if (cookies[SESSION_COOKIE_NAME]) {
     return { token: cookies[SESSION_COOKIE_NAME], usedCookie: true };
+  }
+  if (allowQueryToken && typeof req.query.token === 'string' && req.query.token.trim()) {
+    return { token: req.query.token.trim(), usedCookie: false };
   }
   return { token: null, usedCookie: false };
 }
@@ -460,10 +602,33 @@ function createSession(
   return { rawToken, session };
 }
 
+const userRevocationListeners = new Set<(userId: string) => void>();
+const schoolRevocationListeners = new Set<(schoolId: string) => void>();
+
+export function registerUserRevocationListener(fn: (userId: string) => void): () => void {
+  userRevocationListeners.add(fn);
+  return () => userRevocationListeners.delete(fn);
+}
+
+export function registerSchoolRevocationListener(fn: (schoolId: string) => void): () => void {
+  schoolRevocationListeners.add(fn);
+  return () => schoolRevocationListeners.delete(fn);
+}
+
 export function revokeUserSessions(userId: string, exceptTokenHash?: string): void {
+  const normalized = normalizeUserId(userId);
   for (const [hash, sess] of sessions.entries()) {
-    if (sess.userId === userId && hash !== exceptTokenHash) {
+    if (sess.userId === normalized && hash !== exceptTokenHash) {
       sessions.delete(hash);
+    }
+  }
+  if (!exceptTokenHash) {
+    for (const listener of userRevocationListeners) {
+      try {
+        listener(normalized);
+      } catch {
+        // non-fatal listener error
+      }
     }
   }
 }
@@ -472,6 +637,13 @@ export function revokeSchoolSessions(schoolId: string): void {
   for (const [hash, sess] of sessions.entries()) {
     if (sess.role !== 'super_admin' && sess.schoolId === schoolId) {
       sessions.delete(hash);
+    }
+  }
+  for (const listener of schoolRevocationListeners) {
+    try {
+      listener(schoolId);
+    } catch {
+      // non-fatal listener error
     }
   }
 }
@@ -487,14 +659,68 @@ function generateOneTimeResetCode(): string {
 }
 
 // Internal helpers for tenant module (atomic school + principal provisioning)
+export function isUserIdRetired(rawUserId: string): boolean {
+  return Boolean(store.retiredUserIds[normalizeUserId(rawUserId)]);
+}
+
+export function getRetiredUserIds(schoolId?: string): RetiredUserRecord[] {
+  return Object.values(store.retiredUserIds)
+    .filter((r) => !schoolId || r.schoolId === schoolId)
+    .sort((a, b) => b.deletedAt.localeCompare(a.deletedAt));
+}
+
 export function accountExists(rawUserId: string): boolean {
-  return Boolean(store.accounts[normalizeUserId(rawUserId)]);
+  const normalized = normalizeUserId(rawUserId);
+  return Boolean(store.accounts[normalized] || store.retiredUserIds[normalized]);
 }
 
 export function getAccountsBySchool(schoolId?: string): StoredAuthAccount[] {
   const all = Object.values(store.accounts);
   if (!schoolId) return all;
   return all.filter((a) => a.schoolId === schoolId);
+}
+
+export async function createSchoolAccountWithHashInternal(input: {
+  userId: string;
+  displayName: string;
+  role: Exclude<AuthRole, 'super_admin'>;
+  schoolId: string;
+  passwordSalt: string;
+  passwordHash: string;
+  email?: string;
+  phone?: string;
+  linkedEntityId?: string;
+  mustChangePassword?: boolean;
+}): Promise<PublicAuthUser> {
+  const normalized = normalizeUserId(input.userId);
+  if (store.retiredUserIds[normalized]) {
+    throw new Error(
+      `User ID "${input.userId}" was permanently retired when a previous account was deleted and cannot be reused. Please choose a new unique User ID.`
+    );
+  }
+  if (store.accounts[normalized]) {
+    throw new Error(`User ID "${input.userId}" is already in use.`);
+  }
+  const nowIso = new Date().toISOString();
+  const account: StoredAuthAccount = {
+    userId: normalized,
+    displayUserId: input.userId.trim(),
+    displayName: input.displayName.trim(),
+    role: input.role,
+    schoolId: input.schoolId,
+    passwordSalt: input.passwordSalt,
+    passwordHash: input.passwordHash,
+    status: 'active',
+    email: input.email?.trim() || undefined,
+    phone: input.phone?.trim() || undefined,
+    linkedEntityId: input.linkedEntityId?.trim() || undefined,
+    mustChangePassword: input.mustChangePassword ?? false,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+  };
+  store.accounts[normalized] = account;
+  persistStore();
+  return toPublicUser(account);
 }
 
 export async function createSchoolAccountInternal(input: {
@@ -508,31 +734,19 @@ export async function createSchoolAccountInternal(input: {
   linkedEntityId?: string;
   mustChangePassword?: boolean;
 }): Promise<PublicAuthUser> {
-  const normalized = normalizeUserId(input.userId);
-  if (store.accounts[normalized]) {
-    throw new Error(`User ID "${input.userId}" is already in use.`);
-  }
   const { salt, hash } = await hashPassword(input.password);
-  const nowIso = new Date().toISOString();
-  const account: StoredAuthAccount = {
-    userId: normalized,
-    displayUserId: input.userId.trim(),
-    displayName: input.displayName.trim(),
+  return createSchoolAccountWithHashInternal({
+    userId: input.userId,
+    displayName: input.displayName,
     role: input.role,
     schoolId: input.schoolId,
     passwordSalt: salt,
     passwordHash: hash,
-    status: 'active',
-    email: input.email?.trim() || undefined,
-    phone: input.phone?.trim() || undefined,
-    linkedEntityId: input.linkedEntityId?.trim() || undefined,
+    email: input.email,
+    phone: input.phone,
+    linkedEntityId: input.linkedEntityId,
     mustChangePassword: input.mustChangePassword ?? true,
-    createdAt: nowIso,
-    updatedAt: nowIso,
-  };
-  store.accounts[normalized] = account;
-  persistStore();
-  return toPublicUser(account);
+  });
 }
 
 export function issueResetCodeInternal(rawUserId: string): {
@@ -564,12 +778,15 @@ export interface AuthedRequest extends Request {
   authSession?: StoredSession;
 }
 
-function getAuthenticatedAccount(req: Request): {
+export function getAuthenticatedUserFromRequest(
+  req: Request,
+  allowQueryToken = false
+): {
   session: StoredSession;
   account: StoredAuthAccount;
   usedCookie: boolean;
 } | null {
-  const { token, usedCookie } = extractSessionToken(req);
+  const { token, usedCookie } = extractSessionToken(req, allowQueryToken);
   if (!token) return null;
   const tokenHash = hashToken(token);
   const sess = sessions.get(tokenHash);
@@ -580,9 +797,10 @@ function getAuthenticatedAccount(req: Request): {
     return null;
   }
 
-  // Env-configured Super Admin override
+  // Env-configured Super Admin session check (only when env credentials are explicitly provided)
+  const envSuperRawId = getEnvSuperAdminRawUserId();
   const envSuperId = getEnvSuperAdminUserId();
-  if (getEnvSuperAdminPasscode() && sess.userId === envSuperId && sess.role === 'super_admin') {
+  if (envSuperId && getEnvSuperAdminPassword() && sess.userId === envSuperId && sess.role === 'super_admin') {
     sess.lastSeenAt = now;
     sess.expiresAt = now + SESSION_TTL_MS;
     const nowIso = new Date().toISOString();
@@ -592,7 +810,7 @@ function getAuthenticatedAccount(req: Request): {
       usedCookie,
       account: stored || {
         userId: envSuperId,
-        displayUserId: process.env.SUPER_ADMIN_USER_ID || 'superadmin',
+        displayUserId: envSuperRawId,
         displayName: 'TrackMyBus Platform Owner',
         role: 'super_admin',
         schoolId: 'platform',
@@ -621,7 +839,7 @@ function getAuthenticatedAccount(req: Request): {
         displayUserId: process.env.TRACKMYBUS_ADMIN_USER_ID || 'admin',
         displayName: 'School Transport Admin',
         role: 'admin',
-        schoolId: 'sch_dps_noida',
+        schoolId: 'school_primary',
         passwordSalt: '',
         passwordHash: '',
         status: 'active',
@@ -653,7 +871,7 @@ function getAuthenticatedAccount(req: Request): {
 }
 
 export function requireAuth(req: Request, res: Response, next: NextFunction): void {
-  const result = getAuthenticatedAccount(req);
+  const result = getAuthenticatedUserFromRequest(req);
   if (!result) {
     res.status(401).json({ error: 'Authentication required. Please log in.' });
     return;
@@ -710,133 +928,52 @@ setInterval(() => {
 
 export function createAuthRouter(): Router {
   const router = Router();
+  void ensureEnvSuperAdminSynced().catch(() => {
+    // Non-fatal startup sync; login handler will also ensure sync if env credentials exist
+  });
 
   // ------------------------------------------------------------------
-  // Public Auth Status (never leaks usernames, secrets, or super_admin flag details)
+  // Public Auth Status (never leaks usernames, emails, secrets, or setup flags)
   // ------------------------------------------------------------------
   router.get('/auth/status', (_req, res) => {
+    const envSuperAdminConfigured = Boolean(getEnvSuperAdminUserId() && getEnvSuperAdminPassword());
     const envAdminConfigured = Boolean(getEnvAdminPasscode());
-    const needsAdminSetup = !envAdminConfigured && !hasAnySchoolAdminAccount();
+    const fb = getLastFirebaseAuthSyncResult();
     res.json({
-      needsAdminSetup,
+      needsSuperAdminSetup: false,
+      envSuperAdminConfigured,
+      needsAdminSetup: false,
       envAdminConfigured,
-      totalAccounts: Object.values(store.accounts).filter((a) => a.role !== 'super_admin').length,
+      firebaseAuth: {
+        configured: fb.configured,
+        enabled: fb.enabled,
+        synced: fb.synced,
+        errorCode: fb.errorCode || null,
+        errorMessage: fb.errorMessage || null,
+      },
+      totalAccounts: Object.values(store.accounts).length,
     });
   });
 
-  // One-time School Admin bootstrap (locks permanently once claimed or when env secret is set)
-  router.post('/auth/bootstrap-admin', async (req, res) => {
-    if (getEnvAdminPasscode() || hasAnySchoolAdminAccount()) {
-      res.status(403).json({ error: 'Initial admin setup is already completed.' });
-      return;
-    }
-    const parsed = bootstrapSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid admin setup input.' });
-      return;
-    }
-
-    const userId = normalizeUserId(parsed.data.userId);
-    if (store.accounts[userId]) {
-      res.status(409).json({ error: 'That User ID already exists.' });
-      return;
-    }
-
-    const defaultSchoolId = 'sch_dps_noida';
-    const { salt, hash } = await hashPassword(parsed.data.password);
-    const nowIso = new Date().toISOString();
-    const account: StoredAuthAccount = {
-      userId,
-      displayUserId: parsed.data.userId.trim(),
-      displayName: parsed.data.displayName,
-      role: 'admin',
-      schoolId: defaultSchoolId,
-      passwordSalt: salt,
-      passwordHash: hash,
-      status: 'active',
-      email: parsed.data.email || undefined,
-      mustChangePassword: false,
-      lastLoginAt: nowIso,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    };
-
-    store.accounts[userId] = account;
-    persistStore();
-    appendAuditLog({
-      schoolId: defaultSchoolId,
-      actorUserId: account.displayUserId,
-      actorRole: 'admin',
-      action: 'admin_bootstrapped',
-      entityType: 'user',
-      entityId: account.displayUserId,
-      summary: `Primary school administrator "${account.displayUserId}" created via first-run setup.`,
-    });
-
-    const { rawToken } = createSession(userId, 'admin', defaultSchoolId);
-    setSessionCookie(req, res, rawToken);
-    res.status(201).json({
-      user: toPublicUser(account),
-      accessToken: rawToken,
-      message: 'Primary administrator account created securely.',
+  // Disabled public admin bootstrap: Super Admin creates Principal accounts after first-run setup
+  router.post('/auth/bootstrap-admin', (_req, res) => {
+    res.status(403).json({
+      error: 'Direct administrator setup is disabled. Complete Super Admin setup first, then create Principal accounts inside the platform console.',
     });
   });
 
   // ------------------------------------------------------------------
-  // Hidden / Protected Super Admin Auth Endpoints
+  // Protected Super Admin Status & Login Endpoints (Public setup disabled)
   // ------------------------------------------------------------------
   router.get('/super-admin/status', (_req, res) => {
-    const envConfigured = Boolean(getEnvSuperAdminPasscode());
-    const needsSetup = !envConfigured && !hasAnySuperAdminAccount();
-    res.json({ needsSetup, envConfigured });
+    const envConfigured = Boolean(getEnvSuperAdminUserId() && getEnvSuperAdminPassword());
+    res.json({ needsSetup: false, envConfigured });
   });
 
-  router.post('/super-admin/bootstrap', async (req, res) => {
-    if (getEnvSuperAdminPasscode() || hasAnySuperAdminAccount()) {
-      res.status(403).json({ error: 'Platform Owner setup is already completed.' });
-      return;
-    }
-    const parsed = bootstrapSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid setup details.' });
-      return;
-    }
-    const userId = normalizeUserId(parsed.data.userId);
-    if (store.accounts[userId]) {
-      res.status(409).json({ error: 'That User ID is already in use.' });
-      return;
-    }
-    const { salt, hash } = await hashPassword(parsed.data.password);
-    const nowIso = new Date().toISOString();
-    const account: StoredAuthAccount = {
-      userId,
-      displayUserId: parsed.data.userId.trim(),
-      displayName: parsed.data.displayName,
-      role: 'super_admin',
-      schoolId: 'platform',
-      passwordSalt: salt,
-      passwordHash: hash,
-      status: 'active',
-      email: parsed.data.email || undefined,
-      mustChangePassword: false,
-      lastLoginAt: nowIso,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    };
-    store.accounts[userId] = account;
-    persistStore();
-    appendAuditLog({
-      schoolId: 'platform',
-      actorUserId: account.displayUserId,
-      actorRole: 'super_admin',
-      action: 'super_admin_bootstrapped',
-      entityType: 'super_admin',
-      entityId: account.displayUserId,
-      summary: `Platform Owner "${account.displayUserId}" initialized.`,
+  router.post('/super-admin/bootstrap', (_req, res) => {
+    res.status(403).json({
+      error: 'Public Super Admin setup is disabled. Configure SUPER_ADMIN_USER_ID and SUPER_ADMIN_PASSWORD in server environment variables.',
     });
-    const { rawToken } = createSession(userId, 'super_admin', 'platform');
-    setSessionCookie(req, res, rawToken);
-    res.status(201).json({ user: toPublicUser(account), accessToken: rawToken });
   });
 
   router.post('/super-admin/login', async (req, res) => {
@@ -858,41 +995,31 @@ export function createAuthRouter(): Router {
     }
 
     const envId = getEnvSuperAdminUserId();
-    const envPass = getEnvSuperAdminPasscode();
-    if (envPass && userId === envId) {
-      if (timingSafeStringEqual(parsed.data.password, envPass)) {
-        clearRateLimit(bucketKey);
-        const nowIso = new Date().toISOString();
-        const envAcc: StoredAuthAccount = {
-          userId: envId,
-          displayUserId: process.env.SUPER_ADMIN_USER_ID || 'superadmin',
-          displayName: 'TrackMyBus Platform Owner',
-          role: 'super_admin',
-          schoolId: 'platform',
-          passwordSalt: '',
-          passwordHash: '',
-          status: 'active',
-          mustChangePassword: false,
-          lastLoginAt: nowIso,
-          createdAt: nowIso,
-          updatedAt: nowIso,
-        };
-        const { rawToken } = createSession(envId, 'super_admin', 'platform');
-        setSessionCookie(req, res, rawToken);
-        appendAuditLog({
-          schoolId: 'platform',
-          actorUserId: envAcc.displayUserId,
-          actorRole: 'super_admin',
-          action: 'super_admin_login',
-          entityType: 'session',
-          entityId: envAcc.displayUserId,
-          summary: 'Platform Owner signed in via protected route.',
-        });
-        res.json({ user: toPublicUser(envAcc), accessToken: rawToken });
+    const envPass = getEnvSuperAdminPassword();
+    if (envId && envPass && userId === envId) {
+      await ensureEnvSuperAdminSynced();
+      if (!timingSafeStringEqual(parsed.data.password, envPass)) {
+        await runDummyVerify(parsed.data.password);
+        res.status(401).json({ error: 'Invalid Platform Owner credentials.' });
         return;
       }
-      await runDummyVerify(parsed.data.password);
-      res.status(401).json({ error: 'Invalid Platform Owner credentials.' });
+      clearRateLimit(bucketKey);
+      const synced = store.accounts[envId];
+      synced.lastLoginAt = new Date().toISOString();
+      synced.updatedAt = synced.lastLoginAt;
+      persistStore();
+      const { rawToken } = createSession(envId, 'super_admin', 'platform');
+      setSessionCookie(req, res, rawToken);
+      appendAuditLog({
+        schoolId: 'platform',
+        actorUserId: synced.displayUserId,
+        actorRole: 'super_admin',
+        action: 'super_admin_login',
+        entityType: 'session',
+        entityId: synced.displayUserId,
+        summary: 'Platform Owner signed in.',
+      });
+      res.json({ user: toPublicUser(synced), accessToken: rawToken });
       return;
     }
 
@@ -931,7 +1058,8 @@ export function createAuthRouter(): Router {
   });
 
   // ------------------------------------------------------------------
-  // Public School User Login (rejects super_admin to keep it isolated!)
+  // Unified Single Login Endpoint for ALL Roles (including Super Admin)
+  // Role and schoolId are returned strictly from the authoritative backend store.
   // ------------------------------------------------------------------
   router.post('/auth/login', async (req, res) => {
     const parsed = loginSchema.safeParse(req.body);
@@ -952,6 +1080,43 @@ export function createAuthRouter(): Router {
       return;
     }
 
+    // 1. Env-configured Super Admin (synced to salted scrypt hash + honest Firebase Auth status)
+    const envSuperId = getEnvSuperAdminUserId();
+    const envSuperPass = getEnvSuperAdminPassword();
+    if (!envSuperId && !envSuperPass && !getEnvAdminPasscode() && Object.keys(store.accounts).length === 0) {
+      res.status(503).json({
+        error: 'Authentication is not configured yet. Please set SUPER_ADMIN_USER_ID and SUPER_ADMIN_PASSCODE in server environment variables.',
+      });
+      return;
+    }
+    if (envSuperId && envSuperPass && userId === envSuperId) {
+      await ensureEnvSuperAdminSynced();
+      if (!timingSafeStringEqual(parsed.data.password, envSuperPass)) {
+        await runDummyVerify(parsed.data.password);
+        res.status(401).json({ error: 'Invalid User ID or password.' });
+        return;
+      }
+      clearRateLimit(bucketKey);
+      const synced = store.accounts[envSuperId];
+      synced.lastLoginAt = new Date().toISOString();
+      synced.updatedAt = synced.lastLoginAt;
+      persistStore();
+      const { rawToken } = createSession(envSuperId, 'super_admin', 'platform');
+      setSessionCookie(req, res, rawToken);
+      appendAuditLog({
+        schoolId: 'platform',
+        actorUserId: synced.displayUserId,
+        actorRole: 'super_admin',
+        action: 'super_admin_login',
+        entityType: 'session',
+        entityId: synced.displayUserId,
+        summary: 'Platform Owner signed in.',
+      });
+      res.json({ user: toPublicUser(synced), accessToken: rawToken });
+      return;
+    }
+
+    // 2. Env-configured primary school admin (optional server secret override)
     const envAdminId = getEnvAdminUserId();
     const envPass = getEnvAdminPasscode();
     if (envPass && userId === envAdminId) {
@@ -966,7 +1131,7 @@ export function createAuthRouter(): Router {
               displayUserId: process.env.TRACKMYBUS_ADMIN_USER_ID || 'admin',
               displayName: 'School Transport Admin',
               role: 'admin',
-              schoolId: 'sch_dps_noida',
+              schoolId: 'school_primary',
               passwordSalt: '',
               passwordHash: '',
               status: 'active',
@@ -985,9 +1150,14 @@ export function createAuthRouter(): Router {
       return;
     }
 
+    // 3. Authoritative account lookup for ALL roles (super_admin, principal, admin, teacher, driver, conductor, school_staff, parent)
+    if (store.retiredUserIds[userId]) {
+      await runDummyVerify(parsed.data.password);
+      res.status(401).json({ error: 'Invalid User ID or password.' });
+      return;
+    }
     const account = store.accounts[userId];
-    // Explicitly refuse super_admin credentials on the public login endpoint
-    if (!account || account.role === 'super_admin') {
+    if (!account) {
       await runDummyVerify(parsed.data.password);
       res.status(401).json({ error: 'Invalid User ID or password.' });
       return;
@@ -996,7 +1166,7 @@ export function createAuthRouter(): Router {
     if (account.status !== 'active') {
       await runDummyVerify(parsed.data.password);
       res.status(403).json({
-        error: 'This account has been suspended. Please contact your school administrator.',
+        error: 'This account has been suspended. Please contact your account administrator.',
       });
       return;
     }
@@ -1007,8 +1177,8 @@ export function createAuthRouter(): Router {
       return;
     }
 
-    // Check school account status before allowing login
-    if (schoolLookupFn) {
+    // Check school status for non-platform users before granting a session
+    if (account.role !== 'super_admin' && schoolLookupFn) {
       const school = schoolLookupFn(account.schoolId);
       if (school && school.status !== 'active') {
         res.status(403).json({
@@ -1024,24 +1194,25 @@ export function createAuthRouter(): Router {
     account.updatedAt = nowIso;
     persistStore();
 
+    const sessionSchoolId = account.role === 'super_admin' ? 'platform' : account.schoolId;
     appendAuditLog({
-      schoolId: account.schoolId,
+      schoolId: sessionSchoolId,
       actorUserId: account.displayUserId,
       actorRole: account.role,
-      action: 'user_login',
+      action: account.role === 'super_admin' ? 'super_admin_login' : 'user_login',
       entityType: 'session',
       entityId: account.displayUserId,
-      summary: `${account.role.replace('_', ' ')} "${account.displayUserId}" signed in.`,
+      summary: `Account "${account.displayUserId}" signed in.`,
     });
 
-    const { rawToken } = createSession(account.userId, account.role, account.schoolId);
+    const { rawToken } = createSession(account.userId, account.role, sessionSchoolId);
     setSessionCookie(req, res, rawToken);
     res.json({ user: toPublicUser(account), accessToken: rawToken });
   });
 
   // Restore Session
   router.get('/auth/session', (req, res) => {
-    const result = getAuthenticatedAccount(req);
+    const result = getAuthenticatedUserFromRequest(req);
     if (!result) {
       res.status(401).json({ error: 'No active session.' });
       return;
@@ -1071,7 +1242,7 @@ export function createAuthRouter(): Router {
 
     if (
       (getEnvAdminPasscode() && authUser.userId === getEnvAdminUserId()) ||
-      (getEnvSuperAdminPasscode() && authUser.userId === getEnvSuperAdminUserId())
+      (getEnvSuperAdminPassword() && authUser.userId === getEnvSuperAdminUserId())
     ) {
       res.status(400).json({
         error: 'This password is managed via server environment Secrets.',
@@ -1117,91 +1288,19 @@ export function createAuthRouter(): Router {
     res.json({ ok: true, user: toPublicUser(stored), message: 'Password updated successfully.' });
   });
 
-  // Forgot Password (non-enumerating; excludes super_admin for extra protection)
-  router.post('/auth/forgot-password', (req, res) => {
-    const parsed = forgotSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: 'Please enter a valid User ID.' });
-      return;
-    }
-    const ip = String(req.ip || req.socket.remoteAddress || 'unknown');
-    const userId = normalizeUserId(parsed.data.userId);
-    const rate = checkRateLimit(`forgot:${ip}:${userId}`);
-    if (!rate.allowed) {
-      res.setHeader('Retry-After', String(rate.retryAfterSec));
-      res.status(429).json({ error: 'Too many reset requests. Please try again shortly.' });
-      return;
-    }
-
-    const account = store.accounts[userId];
-    if (account && account.status === 'active' && account.role !== 'super_admin') {
-      account.resetRequestedAt = new Date().toISOString();
-      account.updatedAt = account.resetRequestedAt;
-      persistStore();
-    }
-
-    res.json({
-      ok: true,
-      message:
-        'If an active account matches that User ID, a password reset request has been logged for your school administrator to issue a one-time reset code.',
+  // Public Forgot Password & Reset Password are disabled by policy.
+  // Only authorized administrators (Super Admin -> Principal, Principal/Admin -> school users)
+  // can update passwords from inside the authenticated dashboard (PATCH /api/admin/users/:userId).
+  router.post('/auth/forgot-password', (_req, res) => {
+    res.status(403).json({
+      error: 'Public password reset is disabled. Please contact your authorized administrator to update your password.',
     });
   });
 
-  // Complete Password Reset
-  router.post('/auth/reset-password', async (req, res) => {
-    const parsed = resetSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid reset details.' });
-      return;
-    }
-    const ip = String(req.ip || req.socket.remoteAddress || 'unknown');
-    const userId = normalizeUserId(parsed.data.userId);
-    const rate = checkRateLimit(`reset:${ip}:${userId}`);
-    if (!rate.allowed) {
-      res.setHeader('Retry-After', String(rate.retryAfterSec));
-      res.status(429).json({ error: 'Too many reset attempts. Please try again later.' });
-      return;
-    }
-
-    const account = store.accounts[userId];
-    if (
-      !account ||
-      account.role === 'super_admin' ||
-      account.status !== 'active' ||
-      !account.resetTokenHash ||
-      !account.resetTokenExpiresAt
-    ) {
-      await runDummyVerify(parsed.data.newPassword);
-      res.status(400).json({ error: 'Invalid or expired reset code.' });
-      return;
-    }
-
-    if (new Date(account.resetTokenExpiresAt).getTime() <= Date.now()) {
-      account.resetTokenHash = undefined;
-      account.resetTokenExpiresAt = undefined;
-      persistStore();
-      res.status(400).json({ error: 'This reset code has expired. Please request a new code.' });
-      return;
-    }
-
-    const candidateHash = hashToken(parsed.data.resetCode.trim().toUpperCase());
-    if (!timingSafeStringEqual(candidateHash, account.resetTokenHash)) {
-      res.status(400).json({ error: 'Invalid or expired reset code.' });
-      return;
-    }
-
-    const { salt, hash } = await hashPassword(parsed.data.newPassword);
-    account.passwordSalt = salt;
-    account.passwordHash = hash;
-    account.mustChangePassword = false;
-    account.resetTokenHash = undefined;
-    account.resetTokenExpiresAt = undefined;
-    account.resetRequestedAt = undefined;
-    account.updatedAt = new Date().toISOString();
-    persistStore();
-    revokeUserSessions(account.userId);
-    clearRateLimit(`reset:${ip}:${userId}`);
-    res.json({ ok: true, message: 'Password reset successfully. You may now log in with your new password.' });
+  router.post('/auth/reset-password', (_req, res) => {
+    res.status(403).json({
+      error: 'Public password reset is disabled. Please contact your authorized administrator to update your password.',
+    });
   });
 
   // ------------------------------------------------------------------
@@ -1242,6 +1341,32 @@ export function createAuthRouter(): Router {
     res.json({ users: accounts });
   });
 
+  // Permanently retired User IDs (audit & reuse prevention visibility)
+  router.get('/admin/retired-user-ids', requireSchoolAdmin, (req, res) => {
+    const caller = (req as AuthedRequest).authUser!;
+    const requestedSchoolId =
+      typeof req.query.schoolId === 'string' && req.query.schoolId.trim()
+        ? req.query.schoolId.trim()
+        : undefined;
+
+    if (caller.role !== 'super_admin' && requestedSchoolId && requestedSchoolId !== caller.schoolId) {
+      appendAuditLog({
+        schoolId: caller.schoolId,
+        actorUserId: caller.displayUserId,
+        actorRole: caller.role,
+        action: 'cross_tenant_blocked',
+        entityType: 'retired_user_ids',
+        entityId: requestedSchoolId,
+        summary: `Blocked attempt by ${caller.role} "${caller.displayUserId}" to read retired IDs from school "${requestedSchoolId}".`,
+      });
+      res.status(403).json({ error: 'Cross-school access denied.' });
+      return;
+    }
+
+    const scopeSchoolId = caller.role === 'super_admin' ? requestedSchoolId : caller.schoolId;
+    res.json({ retiredUserIds: getRetiredUserIds(scopeSchoolId) });
+  });
+
   router.post('/admin/users', requireSchoolAdmin, async (req, res) => {
     const caller = (req as AuthedRequest).authUser!;
     const parsed = createAccountSchema.safeParse(req.body);
@@ -1253,7 +1378,7 @@ export function createAuthRouter(): Router {
     // Strict tenant isolation: non-super-admins CANNOT choose another schoolId or create Principals
     let targetSchoolId: string;
     if (caller.role === 'super_admin') {
-      targetSchoolId = parsed.data.schoolId || 'sch_dps_noida';
+      targetSchoolId = parsed.data.schoolId || 'school_primary';
     } else {
       if (parsed.data.schoolId && parsed.data.schoolId !== caller.schoolId) {
         appendAuditLog({
@@ -1266,10 +1391,6 @@ export function createAuthRouter(): Router {
           summary: `Blocked attempt by ${caller.role} "${caller.displayUserId}" to create user in school "${parsed.data.schoolId}".`,
         });
         res.status(403).json({ error: 'You may only create accounts for your own school.' });
-        return;
-      }
-      if (parsed.data.role === 'principal' && caller.role !== 'principal') {
-        res.status(403).json({ error: 'Only Super Admin can create Principal accounts.' });
         return;
       }
       if (
@@ -1344,24 +1465,58 @@ export function createAuthRouter(): Router {
       res.status(403).json({ error: 'Only Super Admin can assign Principal or Super Admin roles.' });
       return;
     }
+    if (caller.role !== 'super_admin' && (account.role === 'super_admin' || account.role === 'principal')) {
+      res.status(403).json({ error: 'Only Super Admin can modify a Principal or Super Admin account.' });
+      return;
+    }
 
     if (parsed.data.status === 'suspended' && targetId === caller.userId) {
       res.status(400).json({ error: 'You cannot suspend your own active account.' });
       return;
     }
 
-    if (parsed.data.displayName !== undefined) account.displayName = parsed.data.displayName;
-    if (parsed.data.role !== undefined) account.role = parsed.data.role;
-    if (parsed.data.status !== undefined) account.status = parsed.data.status;
-    if (parsed.data.linkedEntityId !== undefined) {
-      account.linkedEntityId = parsed.data.linkedEntityId || undefined;
+    const prevStatus = account.status;
+    const prevRole = account.role;
+    const changedFields: string[] = [];
+
+    if (parsed.data.displayName !== undefined && parsed.data.displayName !== account.displayName) {
+      account.displayName = parsed.data.displayName;
+      changedFields.push('displayName');
     }
-    if (parsed.data.email !== undefined) account.email = parsed.data.email || undefined;
-    if (parsed.data.phone !== undefined) account.phone = parsed.data.phone || undefined;
-    if (parsed.data.mustChangePassword !== undefined) {
+    if (parsed.data.role !== undefined && parsed.data.role !== account.role) {
+      account.role = parsed.data.role;
+      changedFields.push(`role:${prevRole}->${parsed.data.role}`);
+    }
+    if (parsed.data.status !== undefined && parsed.data.status !== account.status) {
+      account.status = parsed.data.status;
+    }
+    if (parsed.data.linkedEntityId !== undefined) {
+      const nextLinked = parsed.data.linkedEntityId || undefined;
+      if (nextLinked !== account.linkedEntityId) {
+        account.linkedEntityId = nextLinked;
+        changedFields.push('linkedEntityId');
+      }
+    }
+    if (parsed.data.email !== undefined) {
+      const nextEmail = parsed.data.email || undefined;
+      if (nextEmail !== account.email) {
+        account.email = nextEmail;
+        changedFields.push('email');
+      }
+    }
+    if (parsed.data.phone !== undefined) {
+      const nextPhone = parsed.data.phone || undefined;
+      if (nextPhone !== account.phone) {
+        account.phone = nextPhone;
+        changedFields.push('phone');
+      }
+    }
+    if (parsed.data.mustChangePassword !== undefined && parsed.data.mustChangePassword !== account.mustChangePassword) {
       account.mustChangePassword = parsed.data.mustChangePassword;
+      changedFields.push('mustChangePassword');
     }
 
+    const passwordChanged = Boolean(parsed.data.newPassword);
     if (parsed.data.newPassword) {
       const { salt, hash } = await hashPassword(parsed.data.newPassword);
       account.passwordSalt = salt;
@@ -1379,15 +1534,43 @@ export function createAuthRouter(): Router {
 
     account.updatedAt = new Date().toISOString();
     persistStore();
-    appendAuditLog({
-      schoolId: account.schoolId,
-      actorUserId: caller.displayUserId,
-      actorRole: caller.role,
-      action: 'user_updated',
-      entityType: 'user',
-      entityId: account.displayUserId,
-      summary: `Updated account "${account.displayUserId}" (status: ${account.status}).`,
-    });
+
+    if (prevStatus !== account.status) {
+      appendAuditLog({
+        schoolId: account.schoolId,
+        actorUserId: caller.displayUserId,
+        actorRole: caller.role,
+        action: account.status === 'suspended' ? 'user_deactivated' : 'user_activated',
+        entityType: 'user',
+        entityId: account.displayUserId,
+        summary:
+          account.status === 'suspended'
+            ? `Deactivated ${account.role} account "${account.displayUserId}" and revoked all active sessions.`
+            : `Reactivated ${account.role} account "${account.displayUserId}".`,
+      });
+    }
+    if (passwordChanged) {
+      appendAuditLog({
+        schoolId: account.schoolId,
+        actorUserId: caller.displayUserId,
+        actorRole: caller.role,
+        action: 'user_password_updated',
+        entityType: 'user',
+        entityId: account.displayUserId,
+        summary: `Updated password for ${account.role} account "${account.displayUserId}" (stored hashed; sessions revoked).`,
+      });
+    }
+    if (changedFields.length > 0 || (prevStatus === account.status && !passwordChanged)) {
+      appendAuditLog({
+        schoolId: account.schoolId,
+        actorUserId: caller.displayUserId,
+        actorRole: caller.role,
+        action: 'user_updated',
+        entityType: 'user',
+        entityId: account.displayUserId,
+        summary: `Edited ${account.role} account "${account.displayUserId}"${changedFields.length ? ` (${changedFields.join(', ')})` : ''}.`,
+      });
+    }
     res.json({ user: toPublicUser(account) });
   });
 
@@ -1428,6 +1611,10 @@ export function createAuthRouter(): Router {
       res.status(403).json({ error: 'Cross-school access denied.' });
       return;
     }
+    if (caller.role !== 'super_admin' && (account.role === 'super_admin' || account.role === 'principal')) {
+      res.status(403).json({ error: 'Only Super Admin can delete a Principal or Super Admin account.' });
+      return;
+    }
     if (targetId === caller.userId) {
       res.status(400).json({ error: 'You cannot delete your own active account.' });
       return;
@@ -1436,12 +1623,32 @@ export function createAuthRouter(): Router {
       const otherSupers = Object.values(store.accounts).filter(
         (a) => a.userId !== targetId && a.role === 'super_admin' && a.status === 'active'
       );
-      if (otherSupers.length === 0 && !getEnvSuperAdminPasscode()) {
+      if (otherSupers.length === 0 && !getEnvSuperAdminPassword()) {
         res.status(400).json({ error: 'Cannot delete the last active Super Admin account.' });
         return;
       }
     }
+
+    const nowIso = new Date().toISOString();
+    const isParentAccount = account.role === 'parent';
+
+    // Immediately terminate all active HTTP sessions, tokens, SSE streams, and WebSockets
     revokeUserSessions(account.userId);
+
+    // Permanently retire the User ID so it can never be reassigned to another person
+    store.retiredUserIds[targetId] = {
+      userId: targetId,
+      displayUserId: account.displayUserId,
+      displayName: account.displayName,
+      role: account.role,
+      schoolId: account.schoolId,
+      linkedEntityId: account.linkedEntityId,
+      deletedAt: nowIso,
+      deletedByUserId: caller.displayUserId,
+      deletedByRole: caller.role,
+      childRecordsPreserved: isParentAccount,
+    };
+
     delete store.accounts[targetId];
     persistStore();
     appendAuditLog({
@@ -1451,9 +1658,15 @@ export function createAuthRouter(): Router {
       action: 'user_deleted',
       entityType: 'user',
       entityId: account.displayUserId,
-      summary: `Deleted account "${account.displayUserId}".`,
+      summary: isParentAccount
+        ? `Permanently deleted parent account "${account.displayUserId}". User ID retired permanently and all sessions revoked. Linked student records were preserved and may be re-linked to a new parent account.`
+        : `Permanently deleted ${account.role} account "${account.displayUserId}". User ID retired permanently and all sessions revoked.`,
     });
-    res.json({ ok: true });
+    res.json({
+      ok: true,
+      retiredUserId: account.displayUserId,
+      preservedChildRecords: isParentAccount,
+    });
   });
 
   return router;

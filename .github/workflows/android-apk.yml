@@ -30,7 +30,6 @@ jobs:
       VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
       VITE_WS_BASE_URL: ${{ secrets.VITE_WS_BASE_URL }}
       VITE_OTA_MANIFEST_URL: ${{ secrets.VITE_OTA_MANIFEST_URL }}
-      VITE_DEMO_MODE: ${{ vars.VITE_DEMO_MODE || 'true' }}
       VITE_OSM_TILE_URL: ${{ vars.VITE_OSM_TILE_URL || 'https://tile.openstreetmap.org/{z}/{x}/{y}.png' }}
       VITE_OSRM_BASE_URL: ${{ vars.VITE_OSRM_BASE_URL || 'https://router.project-osrm.org' }}
       VITE_APP_CHANNEL: ${{ inputs.release_channel || 'production' }}
@@ -128,16 +127,19 @@ jobs:
           [ -z "$KEY_PASS" ] && MISSING="${MISSING} ANDROID_KEY_PASSWORD"
           echo "missing=${MISSING}" >> "$GITHUB_OUTPUT"
           if [ -z "$MISSING" ]; then
-            echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/trackmybus-release.jks"
+            if ! echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/trackmybus-release.jks" || [ ! -s "$RUNNER_TEMP/trackmybus-release.jks" ]; then
+              echo "::error::ANDROID_KEYSTORE_BASE64 could not be decoded into a valid non-empty keystore file."
+              exit 1
+            fi
             echo "signed=true" >> "$GITHUB_OUTPUT"
             echo "keystore_path=$RUNNER_TEMP/trackmybus-release.jks" >> "$GITHUB_OUTPUT"
-            echo "Signing secrets detected — building signed Release APK."
+            echo "Signing secrets verified — building signed Release APK."
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::Android signing secrets missing (${MISSING}). Building DEBUG verification APK only (NOT for production distribution)."
+            echo "::warning::Android signing secrets missing (${MISSING}). Building DEBUG test APK ONLY (NOT production-ready)."
           fi
 
-      - name: Build Android APK with Gradle
+      - name: Build Android APK with Gradle & verify signature
         id: gradle
         working-directory: android
         env:
@@ -147,25 +149,79 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
+          VER_NAME="${{ steps.ver.outputs.version_name }}"
+          VER_CODE="${{ steps.ver.outputs.version_code }}"
+          ZIP_NAME="TrackMyBus-Android-APK-v${VER_NAME}.zip"
+
           if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
             ./gradlew assembleRelease --no-daemon --stacktrace
             SRC_APK="app/build/outputs/apk/release/app-release.apk"
-            OUT_NAME="TrackMyBus-v${{ steps.ver.outputs.version_name }}-b${{ steps.ver.outputs.version_code }}-signed.apk"
+            if [ ! -f "$SRC_APK" ]; then
+              echo "::error::Signed Release APK not produced at $SRC_APK (refusing to treat unsigned APK as production-ready)."
+              ls -la app/build/outputs/apk/release/ 2>/dev/null || ls -la app/build/outputs/apk/ 2>/dev/null || true
+              exit 1
+            fi
+            OUT_NAME="TrackMyBus-v${VER_NAME}-b${VER_CODE}-signed.apk"
+            SIGN_STATUS="signed_release"
           else
             ./gradlew assembleDebug --no-daemon --stacktrace
             SRC_APK="app/build/outputs/apk/debug/app-debug.apk"
-            OUT_NAME="TrackMyBus-v${{ steps.ver.outputs.version_name }}-b${{ steps.ver.outputs.version_code }}-DEBUG-UNSIGNED-TEST.apk"
+            if [ ! -f "$SRC_APK" ]; then
+              echo "::error::Debug APK not found at $SRC_APK"
+              ls -la app/build/outputs/apk/ 2>/dev/null || true
+              exit 1
+            fi
+            OUT_NAME="TrackMyBus-v${VER_NAME}-b${VER_CODE}-DEBUG-NOT-FOR-PRODUCTION.apk"
+            SIGN_STATUS="debug_unsigned_test"
           fi
-          if [ ! -f "$SRC_APK" ]; then
-            echo "::error::Expected APK not found at $SRC_APK"
-            ls -la app/build/outputs/apk/ || true
-            exit 1
+
+          # Verify APK cryptographic signature via apksigner when available in Android SDK
+          APKSIGNER_BIN=$(find "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}/build-tools" -name apksigner -type f 2>/dev/null | sort -V | tail -n 1 || true)
+          SIGNATURE_VERIFIED="not_checked"
+          if [ -n "$APKSIGNER_BIN" ]; then
+            if "$APKSIGNER_BIN" verify --print-certs "$SRC_APK" > /tmp/apksigner-verify.txt 2>&1; then
+              SIGNATURE_VERIFIED="verified"
+              echo "apksigner verification: PASS"
+              grep -E 'Signer #1 certificate DN|Signer #1 certificate SHA-256' /tmp/apksigner-verify.txt || true
+            else
+              echo "::error::apksigner verification FAILED for $SRC_APK"
+              cat /tmp/apksigner-verify.txt
+              if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
+                exit 1
+              fi
+              SIGNATURE_VERIFIED="failed"
+            fi
           fi
-          mkdir -p "$GITHUB_WORKSPACE/apk-out"
+
+          rm -rf "$GITHUB_WORKSPACE/apk-out" "$GITHUB_WORKSPACE/apk-zip"
+          mkdir -p "$GITHUB_WORKSPACE/apk-out" "$GITHUB_WORKSPACE/apk-zip"
           cp "$SRC_APK" "$GITHUB_WORKSPACE/apk-out/$OUT_NAME"
           (cd "$GITHUB_WORKSPACE/apk-out" && sha256sum "$OUT_NAME" > release-checksums.txt)
-          cat "$GITHUB_WORKSPACE/apk-out/release-checksums.txt"
+
+          # Package APK + checksum into single named ZIP: TrackMyBus-Android-APK-v<version>.zip
+          python3 - "$GITHUB_WORKSPACE/apk-out" "$GITHUB_WORKSPACE/apk-zip/$ZIP_NAME" <<'PY'
+          import os, sys, zipfile
+          src_dir, out_zip = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_DEFLATED) as zf:
+              for fname in sorted(os.listdir(src_dir)):
+                  fpath = os.path.join(src_dir, fname)
+                  if os.path.isfile(fpath):
+                      zf.write(fpath, fname)
+          PY
+
+          (cd "$GITHUB_WORKSPACE/apk-zip" && sha256sum "$ZIP_NAME" > zip-checksums.txt)
+          APK_SHA256=$(cut -d' ' -f1 "$GITHUB_WORKSPACE/apk-out/release-checksums.txt")
+          ZIP_SHA256=$(cut -d' ' -f1 "$GITHUB_WORKSPACE/apk-zip/zip-checksums.txt")
+          ZIP_SIZE=$(du -h "$GITHUB_WORKSPACE/apk-zip/$ZIP_NAME" | cut -f1)
+
           echo "apk_file=$OUT_NAME" >> "$GITHUB_OUTPUT"
+          echo "zip_file=$ZIP_NAME" >> "$GITHUB_OUTPUT"
+          echo "apk_sha256=$APK_SHA256" >> "$GITHUB_OUTPUT"
+          echo "zip_sha256=$ZIP_SHA256" >> "$GITHUB_OUTPUT"
+          echo "zip_size=$ZIP_SIZE" >> "$GITHUB_OUTPUT"
+          echo "sign_status=$SIGN_STATUS" >> "$GITHUB_OUTPUT"
+          echo "signature_verified=$SIGNATURE_VERIFIED" >> "$GITHUB_OUTPUT"
+          ls -lh "$GITHUB_WORKSPACE/apk-zip/$ZIP_NAME"
 
       - name: Dump Gradle diagnostics on failure
         if: failure()
@@ -180,45 +236,110 @@ jobs:
         if: always()
         run: rm -f "$RUNNER_TEMP/trackmybus-release.jks"
 
-      - name: Upload APK to GitHub Actions Artifacts (30 days)
-        uses: actions/upload-artifact@v6
+      - name: Upload TrackMyBus APK ZIP Artifact (30 days)
+        id: upload_apk
+        uses: actions/upload-artifact@v7
         with:
-          name: TrackMyBus-APK-v${{ steps.ver.outputs.version_name }}-b${{ steps.ver.outputs.version_code }}
-          path: apk-out/
+          name: TrackMyBus-Android-APK-v${{ steps.ver.outputs.version_name }}
+          path: apk-zip/${{ steps.gradle.outputs.zip_file }}
+          archive: false
           retention-days: 30
           if-no-files-found: error
 
-      - name: Publish Signed APK to GitHub Releases
+      - name: Publish APK & ZIP to GitHub Releases
         id: apk_release
         continue-on-error: true
-        if: steps.signing.outputs.signed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: apk-v${{ steps.ver.outputs.version_name }}-${{ steps.ver.outputs.version_code }}
+          ZIP_PATH: apk-zip/${{ steps.gradle.outputs.zip_file }}
+          APK_PATH: apk-out/${{ steps.gradle.outputs.apk_file }}
+          CHECKSUM_PATH: apk-out/release-checksums.txt
+          IS_SIGNED: ${{ steps.signing.outputs.signed }}
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" apk-out/* --clobber
+          if [ "$IS_SIGNED" = "true" ]; then
+            TITLE="TrackMyBus Android v${{ steps.ver.outputs.version_name }} (Build ${{ steps.ver.outputs.version_code }})"
+            NOTES="Signed Release APK for package \`com.trackmybus.app\`. Download \`${{ steps.gradle.outputs.zip_file }}\` or the direct \`.apk\`. Verify SHA-256 via \`release-checksums.txt\`."
+            FLAGS="--latest"
           else
-            gh release create "$TAG" apk-out/* \
-              --title "TrackMyBus Android v${{ steps.ver.outputs.version_name }} (Build ${{ steps.ver.outputs.version_code }})" \
-              --notes "Signed Android APK for package \`com.trackmybus.app\`. Verify integrity using \`release-checksums.txt\`." \
-              --latest
+            TITLE="TrackMyBus Android v${{ steps.ver.outputs.version_name }} (Build ${{ steps.ver.outputs.version_code }}) [DEBUG - NOT FOR PRODUCTION]"
+            NOTES="⚠️ **DEBUG / TEST APK ONLY — NOT Production-Ready.** Configure the 4 Android Keystore GitHub Secrets to publish signed production releases."
+            FLAGS="--prerelease --latest=false"
           fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ZIP_PATH" "$APK_PATH" "$CHECKSUM_PATH" --clobber
+          else
+            gh release create "$TAG" "$ZIP_PATH" "$APK_PATH" "$CHECKSUM_PATH" \
+              --title "$TITLE" \
+              --notes "$NOTES" \
+              $FLAGS
+          fi
+          RELEASE_URL=$(gh release view "$TAG" --json url -q .url)
+          echo "release_url=$RELEASE_URL" >> "$GITHUB_OUTPUT"
+
+      - name: Warn if GitHub Release publish needs permission
+        if: steps.apk_release.outcome == 'failure'
+        run: |
+          echo "::warning::Could not publish GitHub Release. Enable Settings -> Actions -> General -> Workflow permissions = 'Read and write permissions'. The ZIP artifact is still uploaded above."
 
       - name: Write Android Build Summary
         if: always()
         env:
           MISSING_SIGNING: ${{ steps.signing.outputs.missing }}
+          ARTIFACT_URL: ${{ steps.upload_apk.outputs.artifact-url }}
+          ARTIFACT_ID: ${{ steps.upload_apk.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.upload_apk.outputs.artifact-digest }}
+          RELEASE_URL: ${{ steps.apk_release.outputs.release_url }}
           APK_RELEASE_OUTCOME: ${{ steps.apk_release.outcome }}
+          SIGN_STATUS: ${{ steps.gradle.outputs.sign_status }}
+          SIG_VERIFIED: ${{ steps.gradle.outputs.signature_verified }}
+          ZIP_FILE: ${{ steps.gradle.outputs.zip_file }}
+          ZIP_SIZE: ${{ steps.gradle.outputs.zip_size }}
+          ZIP_SHA256: ${{ steps.gradle.outputs.zip_sha256 }}
+          APK_FILE: ${{ steps.gradle.outputs.apk_file }}
+          APK_SHA256: ${{ steps.gradle.outputs.apk_sha256 }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          echo "### TrackMyBus Android APK Build Summary" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Job Status: \`${{ job.status }}\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Package ID: \`com.trackmybus.app\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Version Name: \`${{ steps.ver.outputs.version_name || 'n/a' }}\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Version Code: \`${{ steps.ver.outputs.version_code || 'n/a' }}\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "- File: \`${{ steps.gradle.outputs.apk_file || 'not built' }}\`" >> "$GITHUB_STEP_SUMMARY"
-          if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
-            echo "- Signing: **Signed Release APK** (Release publish outcome: \`${APK_RELEASE_OUTCOME:-skipped}\`)" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "- Signing: **DEBUG TEST APK ONLY** — missing secrets:\`${MISSING_SIGNING}\`" >> "$GITHUB_STEP_SUMMARY"
-          fi
+          {
+            echo "### TrackMyBus Android APK Build Summary"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Job Status | \`${{ job.status }}\` |"
+            echo "| Package ID | \`com.trackmybus.app\` |"
+            echo "| Version Name | \`${{ steps.ver.outputs.version_name || 'n/a' }}\` |"
+            echo "| Version Code | \`${{ steps.ver.outputs.version_code || 'n/a' }}\` |"
+            echo "| APK File | \`${APK_FILE:-not built}\` |"
+            echo "| ZIP File | \`${ZIP_FILE:-not built}\` (${ZIP_SIZE:-n/a}) |"
+            if [ "$SIGN_STATUS" = "signed_release" ]; then
+              echo "| Signing Status | ✅ **Signed Release APK** (apksigner: \`${SIG_VERIFIED:-n/a}\`) — Production-Ready |"
+            elif [ "$SIGN_STATUS" = "debug_unsigned_test" ]; then
+              echo "| Signing Status | ⚠️ **DEBUG / UNSIGNED TEST APK — NOT Production-Ready** |"
+            else
+              echo "| Signing Status | ❌ **Build failed before APK signing completed** |"
+            fi
+            [ -n "$APK_SHA256" ] && echo "| APK SHA-256 | \`${APK_SHA256}\` |"
+            [ -n "$ZIP_SHA256" ] && echo "| ZIP SHA-256 | \`${ZIP_SHA256}\` |"
+            echo ""
+            echo "#### Downloads (Real GitHub-Generated Links)"
+            if [ -n "$ARTIFACT_URL" ]; then
+              echo "- **Artifact ZIP (30 days):** [${ZIP_FILE:-Download APK ZIP}](${ARTIFACT_URL}) (Artifact ID: \`${ARTIFACT_ID}\`)"
+              [ -n "$ARTIFACT_DIGEST" ] && echo "  - Artifact Digest: \`${ARTIFACT_DIGEST}\`"
+            else
+              echo "- **Artifact ZIP:** Not uploaded — inspect this run: [Workflow Run](${RUN_URL})"
+            fi
+            if [ -n "$RELEASE_URL" ]; then
+              if [ "$SIGN_STATUS" = "signed_release" ]; then
+                echo "- **GitHub Release (Signed APK + ZIP):** [Open Production Release](${RELEASE_URL})"
+              else
+                echo "- **GitHub Pre-Release (DEBUG Test Only — NOT Production-Ready):** [Open Pre-Release](${RELEASE_URL})"
+              fi
+            elif [ "$APK_RELEASE_OUTCOME" = "failure" ]; then
+              echo "- **GitHub Release:** Upload skipped/failed (check \`Workflow permissions = Read and write\`)."
+            fi
+            if [ -n "$MISSING_SIGNING" ]; then
+              echo ""
+              echo "> ⚠️ **Missing Signing Secrets (for Signed Production Release APK):** \`${MISSING_SIGNING}\`"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

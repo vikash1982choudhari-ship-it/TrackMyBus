@@ -18,6 +18,7 @@ export interface AuthUser {
   schoolName?: string;
   schoolCode?: string;
   schoolLogoUrl?: string;
+  permissions: string[];
   status: 'active' | 'suspended';
   linkedEntityId?: string;
   email?: string;
@@ -31,6 +32,8 @@ export interface AuthUser {
 }
 
 export interface AuthStatusResponse {
+  needsSuperAdminSetup: boolean;
+  envSuperAdminConfigured: boolean;
   needsAdminSetup: boolean;
   envAdminConfigured: boolean;
   totalAccounts: number;
@@ -58,6 +61,19 @@ export interface PlatformAuditLogItem {
   entityId: string;
   summary: string;
   createdAt: string;
+}
+
+export interface RetiredUserRecord {
+  userId: string;
+  displayUserId: string;
+  displayName: string;
+  role: AppAuthRole;
+  schoolId: string;
+  linkedEntityId?: string;
+  deletedAt: string;
+  deletedByUserId: string;
+  deletedByRole: AppAuthRole;
+  childRecordsPreserved?: boolean;
 }
 
 export interface SchoolSubscriptionInfo {
@@ -133,13 +149,43 @@ export interface SuperAdminOverview {
     activeTrips: number;
     openAlerts: number;
     totalUserAccounts: number;
+    pendingRegistrationRequests?: number;
   };
   schools: ManagedSchool[];
   platformSettings: PlatformSettings;
 }
 
+export interface SchoolRegistrationRequestItem {
+  requestId: string;
+  schoolName: string;
+  schoolCode: string;
+  address: string;
+  city: string;
+  state: string;
+  contactNumber: string;
+  schoolEmail?: string;
+  principalName: string;
+  principalEmail: string;
+  principalPhone?: string;
+  principalUserId: string;
+  campusLat: number;
+  campusLng: number;
+  notes?: string;
+  status: 'pending' | 'approved' | 'rejected';
+  reviewNote?: string;
+  approvedSchoolId?: string;
+  reviewedByUserId?: string;
+  reviewedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 // Bearer token strictly held in JS memory (never localStorage or sessionStorage)
 let inMemoryAccessToken: string | null = null;
+
+export function getAccessToken(): string | null {
+  return inMemoryAccessToken;
+}
 
 export function clearMemoryToken(): void {
   inMemoryAccessToken = null;
@@ -224,26 +270,6 @@ export async function changeOwnPassword(
     body: JSON.stringify({ currentPassword, newPassword }),
   });
   return data.user;
-}
-
-export async function requestPasswordReset(userId: string): Promise<string> {
-  const data = await apiRequest<{ message: string }>('/api/auth/forgot-password', {
-    method: 'POST',
-    body: JSON.stringify({ userId }),
-  });
-  return data.message;
-}
-
-export async function completePasswordReset(input: {
-  userId: string;
-  resetCode: string;
-  newPassword: string;
-}): Promise<string> {
-  const data = await apiRequest<{ message: string }>('/api/auth/reset-password', {
-    method: 'POST',
-    body: JSON.stringify(input),
-  });
-  return data.message;
 }
 
 // Hidden Super Admin auth APIs
@@ -352,6 +378,59 @@ export async function fetchSystemAuditLogs(schoolId?: string): Promise<PlatformA
   return data.logs;
 }
 
+// School Registration Request APIs (Public submission + Super Admin review)
+export async function submitSchoolRegistrationRequest(input: {
+  schoolName: string;
+  schoolCode: string;
+  address: string;
+  city: string;
+  state: string;
+  contactNumber: string;
+  schoolEmail?: string;
+  principalName: string;
+  principalEmail: string;
+  principalPhone?: string;
+  principalUserId: string;
+  principalPassword: string;
+  notes?: string;
+}): Promise<{ request: SchoolRegistrationRequestItem; message: string }> {
+  return apiRequest<{ request: SchoolRegistrationRequestItem; message: string }>(
+    '/api/schools/register-request',
+    { method: 'POST', body: JSON.stringify(input) }
+  );
+}
+
+export async function fetchRegistrationRequests(): Promise<SchoolRegistrationRequestItem[]> {
+  const data = await apiRequest<{ requests: SchoolRegistrationRequestItem[] }>(
+    '/api/super-admin/registration-requests'
+  );
+  return data.requests;
+}
+
+export async function approveRegistrationRequest(
+  requestId: string,
+  options: { plan?: 'starter' | 'standard' | 'enterprise'; reviewNote?: string } = {}
+): Promise<{
+  request: SchoolRegistrationRequestItem;
+  school: ManagedSchool;
+  principal: AuthUser;
+}> {
+  return apiRequest(
+    `/api/super-admin/registration-requests/${encodeURIComponent(requestId)}/approve`,
+    { method: 'POST', body: JSON.stringify(options) }
+  );
+}
+
+export async function rejectRegistrationRequest(
+  requestId: string,
+  reviewNote?: string
+): Promise<{ request: SchoolRegistrationRequestItem }> {
+  return apiRequest(
+    `/api/super-admin/registration-requests/${encodeURIComponent(requestId)}/reject`,
+    { method: 'POST', body: JSON.stringify({ reviewNote: reviewNote || '' }) }
+  );
+}
+
 export async function syncTenantMetrics(metrics: {
   students: number;
   parents: number;
@@ -420,8 +499,24 @@ export async function issueUserResetCode(userId: string): Promise<IssuedResetCod
   );
 }
 
-export async function deleteManagedUser(userId: string): Promise<void> {
-  await apiRequest<{ ok: boolean }>(`/api/admin/users/${encodeURIComponent(userId)}`, {
-    method: 'DELETE',
-  });
+export async function listRetiredUserIds(schoolId?: string): Promise<RetiredUserRecord[]> {
+  const qs = schoolId ? `?schoolId=${encodeURIComponent(schoolId)}` : '';
+  const data = await apiRequest<{ retiredUserIds: RetiredUserRecord[] }>(
+    `/api/admin/retired-user-ids${qs}`
+  );
+  return data.retiredUserIds;
+}
+
+export async function fetchTenantAuditLogs(): Promise<PlatformAuditLogItem[]> {
+  const data = await apiRequest<{ logs: PlatformAuditLogItem[] }>('/api/tenant/audit-logs');
+  return data.logs;
+}
+
+export async function deleteManagedUser(
+  userId: string
+): Promise<{ ok: boolean; retiredUserId?: string; preservedChildRecords?: boolean }> {
+  return apiRequest<{ ok: boolean; retiredUserId?: string; preservedChildRecords?: boolean }>(
+    `/api/admin/users/${encodeURIComponent(userId)}`,
+    { method: 'DELETE' }
+  );
 }

@@ -73,7 +73,7 @@ export function AdminManagement(props: AdminManagementProps) {
   const [qrStudent, setQrStudent] = useState<Student | null>(null);
   const [reassignTarget, setReassignTarget] = useState<Student | null>(null);
   const [editStudentTarget, setEditStudentTarget] = useState<Student | null>(null);
-  const [editStudentForm, setEditStudentForm] = useState({ fullName: '', admissionNo: '', grade: '', section: '' });
+  const [editStudentForm, setEditStudentForm] = useState({ fullName: '', admissionNo: '', grade: '', section: '', parentId: '' });
 
   // Forms
   const [stuForm, setStuForm] = useState({ admissionNo: '', fullName: '', grade: 'Grade 5', section: 'A', parentId: '', busId: '', routeId: '', pickupStopId: '', dropStopId: '' });
@@ -236,6 +236,7 @@ export function AdminManagement(props: AdminManagementProps) {
                                     admissionNo: stu.admissionNo,
                                     grade: stu.grade,
                                     section: stu.section,
+                                    parentId: stu.parentId || '',
                                   });
                                 }}
                                 className="px-2.5 py-1.5 border border-slate-200 rounded-md hover:bg-slate-100 cursor-pointer"
@@ -310,6 +311,21 @@ export function AdminManagement(props: AdminManagementProps) {
                   <div className="grid grid-cols-2 gap-2">
                     <input required placeholder="Grade" value={editStudentForm.grade} onChange={(e) => setEditStudentForm((f) => ({ ...f, grade: e.target.value }))} className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg" />
                     <input required placeholder="Section" value={editStudentForm.section} onChange={(e) => setEditStudentForm((f) => ({ ...f, section: e.target.value }))} className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg" />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">Linked Parent</label>
+                    <select
+                      value={editStudentForm.parentId}
+                      onChange={(e) => setEditStudentForm((f) => ({ ...f, parentId: e.target.value }))}
+                      className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                    >
+                      <option value="">Keep current / Unassigned</option>
+                      {props.parents.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.fullName} ({p.phone})
+                        </option>
+                      ))}
+                    </select>
                   </div>
                 </div>
                 <div className="flex justify-end gap-2">

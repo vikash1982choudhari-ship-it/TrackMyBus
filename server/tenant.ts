@@ -6,10 +6,14 @@ import { z } from 'zod';
 import {
   accountExists,
   appendAuditLog,
+  checkRateLimit,
   createSchoolAccountInternal,
+  createSchoolAccountWithHashInternal,
   getAccountsBySchool,
   getAuditLogs,
+  hashPassword,
   issueResetCodeInternal,
+  normalizeUserId,
   registerSchoolLookup,
   requireAuth,
   requireSchoolAdmin,
@@ -89,12 +93,65 @@ export interface SchoolMetricsSnapshot {
   openAlerts: number;
 }
 
+export interface SchoolRegistrationRequest {
+  requestId: string;
+  schoolName: string;
+  schoolCode: string;
+  address: string;
+  city: string;
+  state: string;
+  contactNumber: string;
+  schoolEmail?: string;
+  principalName: string;
+  principalEmail: string;
+  principalPhone?: string;
+  principalUserId: string;
+  passwordSalt?: string;
+  passwordHash?: string;
+  campusLat: number;
+  campusLng: number;
+  notes?: string;
+  status: 'pending' | 'approved' | 'rejected';
+  reviewNote?: string;
+  approvedSchoolId?: string;
+  reviewedByUserId?: string;
+  reviewedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PublicSchoolRegistrationRequest {
+  requestId: string;
+  schoolName: string;
+  schoolCode: string;
+  address: string;
+  city: string;
+  state: string;
+  contactNumber: string;
+  schoolEmail?: string;
+  principalName: string;
+  principalEmail: string;
+  principalPhone?: string;
+  principalUserId: string;
+  campusLat: number;
+  campusLng: number;
+  notes?: string;
+  status: 'pending' | 'approved' | 'rejected';
+  reviewNote?: string;
+  approvedSchoolId?: string;
+  reviewedByUserId?: string;
+  reviewedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 interface TenantStoreData {
   version: number;
   schools: Record<string, TenantSchool>;
   subscriptions: Record<string, SchoolSubscription>;
   schoolSettings: Record<string, SchoolSettingsRecord>;
   metrics: Record<string, SchoolMetricsSnapshot>;
+  registrationRequests: Record<string, SchoolRegistrationRequest>;
   platformSettings: PlatformSettingsRecord;
 }
 
@@ -140,6 +197,7 @@ function loadTenantStore(): TenantStoreData {
           subscriptions: parsed.subscriptions || {},
           schoolSettings: parsed.schoolSettings || {},
           metrics: parsed.metrics || {},
+          registrationRequests: parsed.registrationRequests || {},
           platformSettings: { ...DEFAULT_PLATFORM_SETTINGS, ...(parsed.platformSettings || {}) },
         };
       }
@@ -153,6 +211,7 @@ function loadTenantStore(): TenantStoreData {
     subscriptions: {},
     schoolSettings: {},
     metrics: {},
+    registrationRequests: {},
     platformSettings: { ...DEFAULT_PLATFORM_SETTINGS },
   };
 }
@@ -253,6 +312,35 @@ const schoolSettingsSchema = z.object({
   mapProviderOverride: z.enum(['inherit', 'osm', 'google']).optional(),
 });
 
+const schoolRegistrationRequestSchema = z.object({
+  schoolName: z.string().trim().min(2, 'School name is required.').max(140),
+  schoolCode: SCHOOL_CODE_SCHEMA,
+  address: z.string().trim().min(3, 'School address is required.').max(260),
+  city: z.string().trim().min(2, 'City is required.').max(80),
+  state: z.string().trim().min(2, 'State is required.').max(80),
+  contactNumber: z.string().trim().min(6, 'Contact number is required.').max(32),
+  schoolEmail: z.string().trim().email('Valid school email is required.').max(120).optional().or(z.literal('')),
+  principalName: z.string().trim().min(2, 'Principal full name is required.').max(120),
+  principalEmail: z.string().trim().email('Valid principal email is required.').max(120),
+  principalPhone: z.string().trim().max(32).optional().or(z.literal('')),
+  principalUserId: USER_ID_SCHEMA,
+  principalPassword: PASSWORD_SCHEMA,
+  campusLat: z.number().finite().min(-90).max(90).optional(),
+  campusLng: z.number().finite().min(-180).max(180).optional(),
+  notes: z.string().trim().max(400).optional().or(z.literal('')),
+});
+
+const approveRequestSchema = z.object({
+  plan: z.enum(['starter', 'standard', 'enterprise']).optional(),
+  maxBuses: z.number().int().min(1).max(500).optional(),
+  maxStudents: z.number().int().min(10).max(20000).optional(),
+  reviewNote: z.string().trim().max(300).optional().or(z.literal('')),
+});
+
+const rejectRequestSchema = z.object({
+  reviewNote: z.string().trim().max(300).optional().or(z.literal('')),
+});
+
 const syncMetricsSchema = z.object({
   students: z.number().int().min(0).max(100000),
   parents: z.number().int().min(0).max(100000),
@@ -263,6 +351,13 @@ const syncMetricsSchema = z.object({
   activeTrips: z.number().int().min(0).max(10000),
   openAlerts: z.number().int().min(0).max(10000),
 });
+
+function toPublicRegistrationRequest(
+  req: SchoolRegistrationRequest
+): PublicSchoolRegistrationRequest {
+  const { passwordSalt: _s, passwordHash: _h, ...pub } = req;
+  return pub;
+}
 
 function planDefaults(plan: 'starter' | 'standard' | 'enterprise') {
   if (plan === 'enterprise') return { maxBuses: 50, maxStudents: 3500, monthlyFeeInr: 24999 };
@@ -307,6 +402,302 @@ export function createTenantRouter(): Router {
   const router = Router();
 
   // ------------------------------------------------------------------
+  // PUBLIC — School Registration Request Submission (Real Onboarding)
+  // ------------------------------------------------------------------
+  router.post('/schools/register-request', async (req, res) => {
+    const ip = String(req.ip || req.socket.remoteAddress || 'unknown');
+    const rate = checkRateLimit(`school_reg:${ip}`);
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSec));
+      res.status(429).json({
+        error: `Too many registration requests. Please wait ${Math.ceil(rate.retryAfterSec / 60)} minute(s).`,
+      });
+      return;
+    }
+
+    const parsed = schoolRegistrationRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Invalid school registration details.',
+      });
+      return;
+    }
+
+    const codeUpper = parsed.data.schoolCode.toUpperCase();
+    const normPrincipalId = normalizeUserId(parsed.data.principalUserId);
+
+    const existingSchool = Object.values(tenantStore.schools).some(
+      (s) => s.code.toUpperCase() === codeUpper
+    );
+    if (existingSchool) {
+      res.status(409).json({ error: `School code "${codeUpper}" is already registered.` });
+      return;
+    }
+
+    const pendingSameCode = Object.values(tenantStore.registrationRequests).some(
+      (r) => r.status === 'pending' && r.schoolCode.toUpperCase() === codeUpper
+    );
+    if (pendingSameCode) {
+      res.status(409).json({
+        error: `A registration request for school code "${codeUpper}" is already pending review.`,
+      });
+      return;
+    }
+
+    if (accountExists(normPrincipalId)) {
+      res.status(409).json({
+        error: `Principal User ID "${parsed.data.principalUserId}" is already in use.`,
+      });
+      return;
+    }
+
+    const pendingSameUser = Object.values(tenantStore.registrationRequests).some(
+      (r) => r.status === 'pending' && normalizeUserId(r.principalUserId) === normPrincipalId
+    );
+    if (pendingSameUser) {
+      res.status(409).json({
+        error: `Principal User ID "${parsed.data.principalUserId}" is already reserved in a pending request.`,
+      });
+      return;
+    }
+
+    // Hash password immediately so plaintext password is NEVER persisted
+    const { salt, hash } = await hashPassword(parsed.data.principalPassword);
+    const nowIso = new Date().toISOString();
+    const requestId = `reg_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+
+    const record: SchoolRegistrationRequest = {
+      requestId,
+      schoolName: parsed.data.schoolName,
+      schoolCode: codeUpper,
+      address: parsed.data.address,
+      city: parsed.data.city,
+      state: parsed.data.state,
+      contactNumber: parsed.data.contactNumber,
+      schoolEmail: parsed.data.schoolEmail || undefined,
+      principalName: parsed.data.principalName,
+      principalEmail: parsed.data.principalEmail,
+      principalPhone: parsed.data.principalPhone || undefined,
+      principalUserId: parsed.data.principalUserId.trim(),
+      passwordSalt: salt,
+      passwordHash: hash,
+      campusLat: parsed.data.campusLat ?? 28.6139,
+      campusLng: parsed.data.campusLng ?? 77.209,
+      notes: parsed.data.notes || undefined,
+      status: 'pending',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    tenantStore.registrationRequests[requestId] = record;
+    persistTenantStore();
+
+    appendAuditLog({
+      schoolId: 'platform',
+      actorUserId: record.principalUserId,
+      actorRole: 'public_applicant',
+      action: 'school_registration_requested',
+      entityType: 'registration_request',
+      entityId: requestId,
+      summary: `New school registration request submitted for "${record.schoolName}" (${record.schoolCode}).`,
+    });
+
+    res.status(201).json({
+      request: toPublicRegistrationRequest(record),
+      message:
+        'School registration request submitted. Once Super Admin approves it, you can log in with your Principal User ID and Password.',
+    });
+  });
+
+  // ------------------------------------------------------------------
+  // SUPER ADMIN — Registration Requests Approval / Rejection
+  // ------------------------------------------------------------------
+  router.get('/super-admin/registration-requests', requireSuperAdmin, (_req, res) => {
+    const order: Record<SchoolRegistrationRequest['status'], number> = {
+      pending: 0,
+      approved: 1,
+      rejected: 2,
+    };
+    const requests = Object.values(tenantStore.registrationRequests)
+      .sort((a, b) => order[a.status] - order[b.status] || b.createdAt.localeCompare(a.createdAt))
+      .map(toPublicRegistrationRequest);
+    res.json({ requests });
+  });
+
+  router.post('/super-admin/registration-requests/:requestId/approve', requireSuperAdmin, async (req, res) => {
+    const caller = (req as AuthedRequest).authUser!;
+    const request = tenantStore.registrationRequests[req.params.requestId];
+    if (!request) {
+      res.status(404).json({ error: 'Registration request not found.' });
+      return;
+    }
+    if (request.status !== 'pending') {
+      res.status(409).json({ error: `This request is already ${request.status}.` });
+      return;
+    }
+    if (!request.passwordSalt || !request.passwordHash) {
+      res.status(400).json({ error: 'Request credential hash is missing. Ask the school to re-submit.' });
+      return;
+    }
+
+    const parsed = approveRequestSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid approval payload.' });
+      return;
+    }
+
+    const codeUpper = request.schoolCode.toUpperCase();
+    if (Object.values(tenantStore.schools).some((s) => s.code.toUpperCase() === codeUpper)) {
+      res.status(409).json({ error: `School code "${codeUpper}" is already registered.` });
+      return;
+    }
+    if (accountExists(request.principalUserId)) {
+      res.status(409).json({
+        error: `Principal User ID "${request.principalUserId}" is already in use.`,
+      });
+      return;
+    }
+
+    const schoolId = `sch_${codeUpper.toLowerCase().replace(/[^a-z0-9]+/g, '_')}_${crypto.randomBytes(2).toString('hex')}`;
+    const nowIso = new Date().toISOString();
+    const school: TenantSchool = {
+      schoolId,
+      name: request.schoolName,
+      code: codeUpper,
+      address: request.address,
+      city: request.city,
+      state: request.state,
+      contactNumber: request.contactNumber,
+      email: request.schoolEmail,
+      principalName: request.principalName,
+      principalEmail: request.principalEmail,
+      principalUserId: request.principalUserId,
+      status: 'active',
+      campusLat: request.campusLat,
+      campusLng: request.campusLng,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const plan = parsed.data.plan || 'standard';
+    const defaults = planDefaults(plan);
+    const renewal = new Date();
+    renewal.setFullYear(renewal.getFullYear() + 1);
+
+    tenantStore.schools[schoolId] = school;
+    tenantStore.subscriptions[schoolId] = {
+      schoolId,
+      plan,
+      status: 'active',
+      maxBuses: parsed.data.maxBuses ?? defaults.maxBuses,
+      maxStudents: parsed.data.maxStudents ?? defaults.maxStudents,
+      monthlyFeeInr: defaults.monthlyFeeInr,
+      renewalDate: renewal.toISOString().slice(0, 10),
+      updatedAt: nowIso,
+    };
+    tenantStore.schoolSettings[schoolId] = {
+      schoolId,
+      gpsIntervalSec: 5,
+      staleThresholdSec: 45,
+      allowConductorOfflineSync: true,
+      showConductorContactToParents: true,
+      mapProviderOverride: 'inherit',
+      updatedAt: nowIso,
+    };
+    tenantStore.metrics[schoolId] = defaultMetrics();
+
+    try {
+      const principalUser = await createSchoolAccountWithHashInternal({
+        userId: request.principalUserId,
+        displayName: request.principalName,
+        role: 'principal',
+        schoolId,
+        passwordSalt: request.passwordSalt,
+        passwordHash: request.passwordHash,
+        email: request.principalEmail,
+        phone: request.principalPhone || request.contactNumber,
+        mustChangePassword: false,
+      });
+
+      request.status = 'approved';
+      request.approvedSchoolId = schoolId;
+      request.reviewNote = parsed.data.reviewNote || undefined;
+      request.reviewedByUserId = caller.displayUserId;
+      request.reviewedAt = nowIso;
+      request.updatedAt = nowIso;
+      delete request.passwordSalt;
+      delete request.passwordHash;
+      persistTenantStore();
+
+      appendAuditLog({
+        schoolId,
+        actorUserId: caller.displayUserId,
+        actorRole: 'super_admin',
+        action: 'school_request_approved',
+        entityType: 'registration_request',
+        entityId: request.requestId,
+        summary: `Approved school "${school.name}" (${school.code}) and activated Principal "${principalUser.userId}".`,
+      });
+
+      res.json({
+        request: toPublicRegistrationRequest(request),
+        school: buildSchoolPayload(school),
+        principal: principalUser,
+      });
+    } catch (err) {
+      delete tenantStore.schools[schoolId];
+      delete tenantStore.subscriptions[schoolId];
+      delete tenantStore.schoolSettings[schoolId];
+      delete tenantStore.metrics[schoolId];
+      persistTenantStore();
+      res.status(409).json({
+        error: err instanceof Error ? err.message : 'Unable to activate Principal account.',
+      });
+    }
+  });
+
+  router.post('/super-admin/registration-requests/:requestId/reject', requireSuperAdmin, (req, res) => {
+    const caller = (req as AuthedRequest).authUser!;
+    const request = tenantStore.registrationRequests[req.params.requestId];
+    if (!request) {
+      res.status(404).json({ error: 'Registration request not found.' });
+      return;
+    }
+    if (request.status !== 'pending') {
+      res.status(409).json({ error: `This request is already ${request.status}.` });
+      return;
+    }
+
+    const parsed = rejectRequestSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Invalid rejection note.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    request.status = 'rejected';
+    request.reviewNote = parsed.data.reviewNote || 'Application declined by Platform Owner.';
+    request.reviewedByUserId = caller.displayUserId;
+    request.reviewedAt = nowIso;
+    request.updatedAt = nowIso;
+    delete request.passwordSalt;
+    delete request.passwordHash;
+    persistTenantStore();
+
+    appendAuditLog({
+      schoolId: 'platform',
+      actorUserId: caller.displayUserId,
+      actorRole: 'super_admin',
+      action: 'school_request_rejected',
+      entityType: 'registration_request',
+      entityId: request.requestId,
+      summary: `Rejected school registration request for "${request.schoolName}" (${request.schoolCode}).`,
+    });
+
+    res.json({ request: toPublicRegistrationRequest(request) });
+  });
+
+  // ------------------------------------------------------------------
   // SUPER ADMIN — Platform-Wide Overview & Aggregates
   // ------------------------------------------------------------------
   router.get('/super-admin/overview', requireSuperAdmin, (_req, res) => {
@@ -338,8 +729,14 @@ export function createTenantRouter(): Router {
         totalUserAccounts: 0,
       }
     );
+    const pendingRegistrationRequests = Object.values(tenantStore.registrationRequests).filter(
+      (r) => r.status === 'pending'
+    ).length;
     res.json({
-      totals,
+      totals: {
+        ...totals,
+        pendingRegistrationRequests,
+      },
       schools,
       platformSettings: tenantStore.platformSettings,
     });

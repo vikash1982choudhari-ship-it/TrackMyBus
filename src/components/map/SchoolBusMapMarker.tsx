@@ -222,8 +222,6 @@ export function buildSchoolBusPopupHtml(data: SchoolBusMarkerData): string {
       : data.freshness === 'live'
       ? 'LIVE REAL GPS'
       : data.freshness.toUpperCase()
-    : data.gpsSource === 'simulated'
-    ? 'SIMULATED TEST'
     : data.freshness.toUpperCase();
   const statusColor =
     isRealGps && data.freshness === 'live' && data.driverState !== 'background'
@@ -246,7 +244,7 @@ export function buildSchoolBusPopupHtml(data: SchoolBusMarkerData): string {
     <div style="font-size:11px;color:#0F172A;margin-top:6px;padding-top:6px;border-top:1px solid #E2E8F0;font-family:'JetBrains Mono',monospace;line-height:1.5;">
       Speed: ${Math.round((data.speedKmh ?? 0) * 10) / 10} km/h<br/>
       ${typeof data.accuracyMeters === 'number' ? `Accuracy: ±${Math.round(data.accuracyMeters)} m<br/>` : ''}
-      Source: ${isRealGps ? 'Real Mobile GPS' : data.gpsSource === 'simulated' ? 'Simulated TEST DATA' : 'Last Stored GPS'}<br/>
+      Source: ${isRealGps ? 'Real Mobile GPS' : 'Last Stored GPS'}<br/>
       Last GPS: ${escapeMapHtml(formatRelativeTime(data.updatedAt))}
     </div>
   </div>`;

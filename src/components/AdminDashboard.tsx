@@ -8,7 +8,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { AlertTriangle, Database } from 'lucide-react';
+import { AlertTriangle, BusFront, QrCode, UserCog } from 'lucide-react';
 import { LiveBusMap } from './LiveBusMap.tsx';
 import { SchoolBusMapMarker } from './map/SchoolBusMapMarker.tsx';
 import { formatRelativeTime, getGpsFreshness } from '../lib/geo.ts';
@@ -42,7 +42,6 @@ interface AdminDashboardProps {
   alerts: EmergencyAlert[];
   livePackets: Record<string, LiveGpsPacket>;
   settings: AppSetting | null;
-  onSeedData: () => Promise<void>;
   onNavigateSection: (section: string) => void;
   onUpdateAlert: (alert: EmergencyAlert, status: 'acknowledged' | 'resolved', note: string) => Promise<void>;
 }
@@ -62,11 +61,9 @@ export function AdminDashboard({
   alerts,
   livePackets,
   settings,
-  onSeedData,
   onNavigateSection,
   onUpdateAlert,
 }: AdminDashboardProps) {
-  const [seeding, setSeeding] = useState(false);
   const [selectedBusId, setSelectedBusId] = useState<string | null>(null);
 
   const activeTrips = trips.filter((t) => t.status === 'in_progress' || t.status === 'delayed' || t.status === 'breakdown');
@@ -83,33 +80,43 @@ export function AdminDashboard({
 
   return (
     <div className="space-y-6">
-      {/* One-time Empty Setup Banner */}
+      {/* Real School Setup Guide when workspace has no records yet */}
       {isEmpty && (
         <div className="bg-white border border-slate-200 rounded-xl p-6 flex flex-wrap items-center justify-between gap-4">
           <div className="max-w-xl">
             <h2 className="font-display text-lg font-bold text-slate-900">
-              Initialize your school transport workspace
+              Start adding your real school transport records
             </h2>
             <p className="text-sm text-slate-600 mt-1 leading-relaxed">
-              Your database is connected and secured. Load a South Delhi sample corridor (2 buses, 2 routes, 8 real OpenStreetMap stops, 5 students with opaque QR tokens, drivers, conductors, and scheduled trips) to explore every workflow immediately.
+              Your school workspace is ready. Add your buses, routes, stops, drivers, conductors, teachers, parents, and students with live QR passes.
             </p>
           </div>
-          <button
-            type="button"
-            disabled={seeding}
-            onClick={async () => {
-              setSeeding(true);
-              try {
-                await onSeedData();
-              } finally {
-                setSeeding(false);
-              }
-            }}
-            className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold bg-slate-900 text-white rounded-lg hover:bg-slate-800 disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
-          >
-            <Database className="w-4 h-4" />
-            {seeding ? 'Initializing...' : 'Load Sample School Data'}
-          </button>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => onNavigateSection('fleet')}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold bg-[#1D4ED8] text-white rounded-lg hover:bg-[#1E40AF] cursor-pointer whitespace-nowrap"
+            >
+              <BusFront className="w-3.5 h-3.5" />
+              Add Buses & Routes
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigateSection('students')}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold bg-white border border-slate-300 text-slate-700 rounded-lg hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+            >
+              <QrCode className="w-3.5 h-3.5" />
+              Add Students & QR
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigateSection('accounts')}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold bg-white border border-slate-300 text-slate-700 rounded-lg hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+            >
+              <UserCog className="w-3.5 h-3.5" />
+              Create Accounts
+            </button>
+          </div>
         </div>
       )}
 
