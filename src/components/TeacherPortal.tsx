@@ -1,12 +1,18 @@
-import { useState } from 'react';
-import { BookOpen, BusFront, CheckCircle2, Clock, Users } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import { BookOpen, BusFront, CheckCircle2, Clock, ShieldCheck, Users } from 'lucide-react';
 import { LiveBusMap } from './LiveBusMap.tsx';
 import { SchoolBusMapMarker } from './map/SchoolBusMapMarker.tsx';
 import { formatRelativeTime, getGpsFreshness } from '../lib/geo.ts';
+import {
+  createEarlyLeaveRequest,
+  fetchEarlyLeaveRequests,
+  reviewEarlyLeaveRequest,
+} from '../lib/authClient.ts';
 import type {
   AppSetting,
   AttendanceEvent,
   Bus,
+  EarlyLeaveRequest,
   LiveGpsPacket,
   Route,
   School,
@@ -43,6 +49,35 @@ export function TeacherPortal({
   settings,
 }: TeacherPortalProps) {
   const [selectedBusId, setSelectedBusId] = useState<string | null>(buses[0]?.id || null);
+  const [earlyLeaves, setEarlyLeaves] = useState<EarlyLeaveRequest[]>([]);
+  const [leaveBusy, setLeaveBusy] = useState(false);
+  const [leaveNotice, setLeaveNotice] = useState('');
+  const [leaveError, setLeaveError] = useState('');
+  const [leaveForm, setLeaveForm] = useState({
+    studentId: students[0]?.id || '',
+    guardianName: '',
+    guardianRelation: 'Parent',
+    guardianPhone: '',
+    idVerified: false,
+    idVerificationNote: '',
+    pickupTime: '12:30',
+    reason: '',
+    leaveDate: new Date().toISOString().slice(0, 10),
+  });
+
+  const loadEarlyLeaves = useCallback(async () => {
+    try {
+      const items = await fetchEarlyLeaveRequests();
+      setEarlyLeaves(items);
+    } catch {
+      // ignore if offline
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadEarlyLeaves();
+  }, [loadEarlyLeaves]);
+
   const routeById = new Map(routes.map((r) => [r.id, r]));
   const busById = new Map(buses.map((b) => [b.id, b]));
   const stopById = new Map(stops.map((s) => [s.id, s]));
@@ -237,6 +272,164 @@ export function TeacherPortal({
               )}
             </div>
           </div>
+        </div>
+      </div>
+
+      {/* Teacher Early Leave & Safe Handover */}
+      <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+        <div className="flex items-center gap-2">
+          <ShieldCheck className="w-4 h-4 text-emerald-700" />
+          <h3 className="text-sm font-semibold text-slate-900">
+            Early Leave &amp; Safe Handover
+          </h3>
+        </div>
+        {leaveNotice && <div className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg p-2.5">{leaveNotice}</div>}
+        {leaveError && <div className="text-xs text-red-800 bg-red-50 border border-red-200 rounded-lg p-2.5">{leaveError}</div>}
+
+        <form
+          className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs"
+          onSubmit={async (e) => {
+            e.preventDefault();
+            const stu = students.find((s) => s.id === (leaveForm.studentId || students[0]?.id));
+            if (!stu) {
+              setLeaveError('Select a student first.');
+              return;
+            }
+            setLeaveBusy(true);
+            setLeaveError('');
+            setLeaveNotice('');
+            try {
+              await createEarlyLeaveRequest({
+                studentId: stu.id,
+                studentName: stu.fullName,
+                grade: stu.grade,
+                section: stu.section,
+                busId: stu.busId,
+                parentUserId: stu.parentUids?.[0],
+                guardianName: leaveForm.guardianName,
+                guardianRelation: leaveForm.guardianRelation,
+                guardianPhone: leaveForm.guardianPhone,
+                idVerified: leaveForm.idVerified,
+                idVerificationNote: leaveForm.idVerificationNote || undefined,
+                pickupTime: leaveForm.pickupTime,
+                reason: leaveForm.reason,
+                leaveDate: leaveForm.leaveDate,
+              });
+              setLeaveForm({
+                ...leaveForm,
+                guardianName: '',
+                guardianPhone: '',
+                idVerified: false,
+                idVerificationNote: '',
+                reason: '',
+              });
+              setLeaveNotice(`Early leave request submitted for ${stu.fullName}. Pending Principal approval.`);
+              await loadEarlyLeaves();
+            } catch (err) {
+              setLeaveError(err instanceof Error ? err.message : 'Unable to submit early leave request.');
+            } finally {
+              setLeaveBusy(false);
+            }
+          }}
+        >
+          <select
+            value={leaveForm.studentId || students[0]?.id || ''}
+            onChange={(e) => setLeaveForm({ ...leaveForm, studentId: e.target.value })}
+            className="px-3 py-2 border border-slate-200 rounded-lg bg-white"
+          >
+            {students.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.fullName} ({s.grade}-{s.section})
+              </option>
+            ))}
+          </select>
+          <input
+            required
+            placeholder="Authorized Guardian Name"
+            value={leaveForm.guardianName}
+            onChange={(e) => setLeaveForm({ ...leaveForm, guardianName: e.target.value })}
+            className="px-3 py-2 border border-slate-200 rounded-lg"
+          />
+          <input
+            required
+            placeholder="Relation (e.g., Mother, Father, Uncle)"
+            value={leaveForm.guardianRelation}
+            onChange={(e) => setLeaveForm({ ...leaveForm, guardianRelation: e.target.value })}
+            className="px-3 py-2 border border-slate-200 rounded-lg"
+          />
+          <input
+            required
+            placeholder="Guardian Phone (+91...)"
+            value={leaveForm.guardianPhone}
+            onChange={(e) => setLeaveForm({ ...leaveForm, guardianPhone: e.target.value })}
+            className="px-3 py-2 border border-slate-200 rounded-lg"
+          />
+          <div className="flex gap-2">
+            <input
+              required
+              type="date"
+              value={leaveForm.leaveDate}
+              onChange={(e) => setLeaveForm({ ...leaveForm, leaveDate: e.target.value })}
+              className="flex-1 px-2 py-2 border border-slate-200 rounded-lg"
+            />
+            <input
+              required
+              type="time"
+              value={leaveForm.pickupTime}
+              onChange={(e) => setLeaveForm({ ...leaveForm, pickupTime: e.target.value })}
+              className="w-28 px-2 py-2 border border-slate-200 rounded-lg"
+            />
+          </div>
+          <input
+            required
+            placeholder="Reason for early leave"
+            value={leaveForm.reason}
+            onChange={(e) => setLeaveForm({ ...leaveForm, reason: e.target.value })}
+            className="px-3 py-2 border border-slate-200 rounded-lg"
+          />
+          <label className="flex items-center gap-2 md:col-span-2 text-slate-700 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={leaveForm.idVerified}
+              onChange={(e) => setLeaveForm({ ...leaveForm, idVerified: e.target.checked })}
+              className="w-4 h-4 accent-emerald-700"
+            />
+            <span>Authorized Guardian ID verified physically at school gate</span>
+          </label>
+          <button
+            type="submit"
+            disabled={leaveBusy || students.length === 0}
+            className="py-2 px-4 font-semibold bg-slate-900 text-white rounded-lg hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
+          >
+            Submit Early Leave Request
+          </button>
+        </form>
+
+        <div className="divide-y divide-slate-100 text-xs pt-2">
+          {earlyLeaves.map((r) => (
+            <div key={r.id} className="py-2.5 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <strong className="text-slate-900">{r.studentName}</strong> · Guardian: {r.guardianName} ({r.guardianRelation}) · {r.leaveDate} {r.pickupTime}
+                <div className="text-slate-500">{r.reason} · {r.idVerified ? 'ID Verified' : 'ID Pending'}{r.busRosterUpdated ? ' · Bus Roster Updated' : ''}</div>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="px-2 py-0.5 rounded bg-slate-100 font-bold text-[10px] uppercase">{r.status.replace('_', ' ')}</span>
+                {r.status === 'approved' && r.idVerified && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await reviewEarlyLeaveRequest(r.id, { status: 'handed_over', idVerified: true });
+                      await loadEarlyLeaves();
+                    }}
+                    className="px-2.5 py-1 bg-emerald-700 text-white rounded text-[11px] font-semibold cursor-pointer"
+                  >
+                    Mark Handed Over
+                  </button>
+                )}
+              </div>
+            </div>
+          ))}
+          {earlyLeaves.length === 0 && <p className="py-2 text-slate-500">No early leave entries today.</p>}
         </div>
       </div>
     </div>

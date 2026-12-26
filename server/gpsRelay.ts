@@ -59,7 +59,7 @@ interface SseSubscriber {
 }
 
 const MAX_TRAIL_POINTS = 150;
-const WRITE_ALLOWED_ROLES = new Set(['driver', 'admin', 'principal', 'super_admin']);
+const WRITE_ALLOWED_ROLES = new Set(['driver', 'admin', 'principal', 'school_owner', 'super_admin']);
 
 const ID_SCHEMA = z
   .string()

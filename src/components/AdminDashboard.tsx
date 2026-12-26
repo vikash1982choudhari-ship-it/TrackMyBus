@@ -28,7 +28,7 @@ import type {
 } from '../types/models.ts';
 
 interface AdminDashboardProps {
-  roleLabel?: 'Principal' | 'School Admin';
+  roleLabel?: 'School Owner' | 'Principal' | 'School Admin';
   schoolName?: string;
   students: Student[];
   parents: Parent[];

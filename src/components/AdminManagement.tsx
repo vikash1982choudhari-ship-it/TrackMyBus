@@ -8,6 +8,7 @@ import {
   ArrowLeftRight,
 } from 'lucide-react';
 import { QrCodeModal } from './QrCodeModal.tsx';
+import { SchoolRequestsPanel } from './SchoolRequestsPanel.tsx';
 import { formatDateTime } from '../lib/geo.ts';
 import { todayIsoDate } from '../lib/seedData.ts';
 import type {
@@ -278,6 +279,23 @@ export function AdminManagement(props: AdminManagementProps) {
             </div>
           </div>
 
+          <SchoolRequestsPanel
+            students={props.students}
+            onApproveStopChange={async ({ studentId, newPickupStopId, newDropStopId, reason }) => {
+              const stu = props.students.find((s) => s.id === studentId);
+              if (!stu) return;
+              await props.onReassignStudent({
+                student: stu,
+                newBusId: stu.busId,
+                newRouteId: stu.routeId,
+                newPickupStopId,
+                newDropStopId,
+                effectiveMode: 'immediate',
+                reason,
+              });
+            }}
+          />
+
           {props.studentAssignments.length > 0 && (
             <div className="bg-white border border-slate-200 rounded-xl p-5">
               <h3 className="text-sm font-semibold text-slate-900">Bus Change History</h3>
@@ -363,19 +381,55 @@ export function AdminManagement(props: AdminManagementProps) {
               <button type="submit" className="w-full py-2 text-xs font-semibold bg-slate-900 text-white rounded-lg cursor-pointer">Add Bus</button>
             </form>
             <div className="divide-y divide-slate-100 text-xs pt-2">
-              {props.buses.map((b) => (
-                <div key={b.id} className="py-2 flex items-center justify-between gap-2">
-                  <div><strong className="font-mono">{b.busNumber}</strong> · {b.registrationNo}</div>
-                  <div className="flex items-center gap-2">
-                    <span className="text-slate-500">{b.capacity} seats</span>
-                    {props.onDeleteBus && (
-                      <button type="button" onClick={() => void props.onDeleteBus?.(b.id)} aria-label={`Delete ${b.busNumber}`} className="p-1 text-red-600 hover:bg-red-50 rounded cursor-pointer">
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    )}
+              {props.buses.map((b) => {
+                const assignedCount = props.students.filter(
+                  (s) => s.busId === b.id && s.status !== 'inactive'
+                ).length;
+                const isOverCapacity = assignedCount > b.capacity;
+                const isNearCapacity = !isOverCapacity && b.capacity > 0 && assignedCount / b.capacity >= 0.9;
+                return (
+                  <div
+                    key={b.id}
+                    className={`py-2.5 flex items-center justify-between gap-2 ${
+                      isOverCapacity ? 'bg-red-50 -mx-2 px-2 rounded-lg' : ''
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div>
+                        <strong className="font-mono">{b.busNumber}</strong> · {b.registrationNo}
+                      </div>
+                      {isOverCapacity && (
+                        <div className="text-[11px] font-bold text-red-700 mt-0.5">
+                          OVER CAPACITY (+{assignedCount - b.capacity} over limit)
+                        </div>
+                      )}
+                      {isNearCapacity && (
+                        <div className="text-[11px] font-semibold text-amber-700 mt-0.5">
+                          Near full ({assignedCount}/{b.capacity} seats)
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span
+                        className={`px-2 py-0.5 rounded font-semibold tabular-nums ${
+                          isOverCapacity
+                            ? 'bg-red-100 text-red-800 border border-red-200'
+                            : isNearCapacity
+                            ? 'bg-amber-100 text-amber-900 border border-amber-200'
+                            : 'text-slate-600'
+                        }`}
+                      >
+                        {assignedCount}/{b.capacity} seats
+                      </span>
+                      {props.onDeleteBus && (
+                        <button type="button" onClick={() => void props.onDeleteBus?.(b.id)} aria-label={`Delete ${b.busNumber}`} className="p-1 text-red-600 hover:bg-red-50 rounded cursor-pointer">
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </div>
 
@@ -475,7 +529,12 @@ export function AdminManagement(props: AdminManagementProps) {
                   if (personKind === 'parent') {
                     await props.onAddParent({ fullName: personForm.fullName, phone: personForm.phone, email: personForm.extra1, address: personForm.extra2 });
                   } else if (personKind === 'driver') {
-                    await props.onAddStaff('driver', { fullName: personForm.fullName, phone: personForm.phone, licenseNo: personForm.extra1 || 'DL01-PENDING' });
+                    await props.onAddStaff('driver', {
+                      fullName: personForm.fullName,
+                      phone: personForm.phone,
+                      licenseNo: personForm.extra1 || 'DL01-PENDING',
+                      ...(personForm.extra2 ? { licenseExpiry: personForm.extra2 } : {}),
+                    });
                   } else if (personKind === 'conductor') {
                     await props.onAddStaff('conductor', { fullName: personForm.fullName, phone: personForm.phone, badgeNo: personForm.extra1 || 'CND-NEW' });
                   } else {
@@ -494,25 +553,65 @@ export function AdminManagement(props: AdminManagementProps) {
               </select>
               <input required placeholder="Full Name" value={personForm.fullName} onChange={(e) => setPersonForm({ ...personForm, fullName: e.target.value })} className="px-3 py-2 text-xs border border-slate-200 rounded-lg" />
               <input required placeholder="Phone (+91 ...)" value={personForm.phone} onChange={(e) => setPersonForm({ ...personForm, phone: e.target.value })} className="px-3 py-2 text-xs border border-slate-200 rounded-lg" />
-              <input placeholder={personKind === 'driver' ? 'License No' : personKind === 'conductor' ? 'Badge No' : personKind === 'school_staff' ? 'Designation' : 'Email'} value={personForm.extra1} onChange={(e) => setPersonForm({ ...personForm, extra1: e.target.value })} className="px-3 py-2 text-xs border border-slate-200 rounded-lg" />
+              <div className="flex gap-1.5">
+                <input placeholder={personKind === 'driver' ? 'License No' : personKind === 'conductor' ? 'Badge No' : personKind === 'school_staff' ? 'Designation' : 'Email'} value={personForm.extra1} onChange={(e) => setPersonForm({ ...personForm, extra1: e.target.value })} className="flex-1 min-w-0 px-3 py-2 text-xs border border-slate-200 rounded-lg" />
+                {personKind === 'driver' && (
+                  <input
+                    type="date"
+                    title="Driver License Expiry Date"
+                    value={personForm.extra2}
+                    onChange={(e) => setPersonForm({ ...personForm, extra2: e.target.value })}
+                    className="w-[126px] px-2 py-2 text-[11px] border border-slate-200 rounded-lg bg-white"
+                  />
+                )}
+              </div>
               <button type="submit" className="py-2 px-4 text-xs font-semibold bg-slate-900 text-white rounded-lg cursor-pointer">Save</button>
             </form>
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
             {[
-              { title: `Parents (${props.parents.length})`, rows: props.parents.map((p) => ({ id: p.id, name: p.fullName, sub: `${p.phone}${p.address ? ' · ' + p.address : ''}` })) },
-              { title: `Drivers (${props.drivers.length})`, rows: props.drivers.map((d) => ({ id: d.id, name: d.fullName, sub: `${d.phone} · License ${d.licenseNo}` })) },
-              { title: `Conductors (${props.conductors.length})`, rows: props.conductors.map((c) => ({ id: c.id, name: c.fullName, sub: `${c.phone} · ${c.badgeNo || 'Active'}` })) },
-              { title: `Gate Staff (${props.staff.length})`, rows: props.staff.map((s) => ({ id: s.id, name: s.fullName, sub: `${s.designation} · ${s.gateName}` })) },
+              { title: `Parents (${props.parents.length})`, rows: props.parents.map((p) => ({ id: p.id, name: p.fullName, sub: `${p.phone}${p.address ? ' · ' + p.address : ''}`, badge: null as null | { label: string; cls: string } })) },
+              {
+                title: `Drivers (${props.drivers.length})`,
+                rows: props.drivers.map((d) => {
+                  let badge: null | { label: string; cls: string } = null;
+                  if (d.licenseExpiry) {
+                    const expMs = new Date(`${d.licenseExpiry}T23:59:59`).getTime();
+                    if (Number.isFinite(expMs)) {
+                      const daysLeft = Math.ceil((expMs - Date.now()) / (1000 * 60 * 60 * 24));
+                      if (daysLeft < 0) {
+                        badge = { label: `LICENSE EXPIRED (${d.licenseExpiry})`, cls: 'bg-red-100 text-red-800 border-red-200' };
+                      } else if (daysLeft <= 30) {
+                        badge = { label: `EXPIRES IN ${daysLeft}d (${d.licenseExpiry})`, cls: 'bg-amber-100 text-amber-900 border-amber-200' };
+                      }
+                    }
+                  }
+                  return {
+                    id: d.id,
+                    name: d.fullName,
+                    sub: `${d.phone} · License ${d.licenseNo}${d.licenseExpiry ? ` · Exp ${d.licenseExpiry}` : ''}`,
+                    badge,
+                  };
+                }),
+              },
+              { title: `Conductors (${props.conductors.length})`, rows: props.conductors.map((c) => ({ id: c.id, name: c.fullName, sub: `${c.phone} · ${c.badgeNo || 'Active'}`, badge: null as null | { label: string; cls: string } })) },
+              { title: `Gate Staff (${props.staff.length})`, rows: props.staff.map((s) => ({ id: s.id, name: s.fullName, sub: `${s.designation} · ${s.gateName}`, badge: null as null | { label: string; cls: string } })) },
             ].map((grp) => (
               <div key={grp.title} className="bg-white border border-slate-200 rounded-xl p-5">
                 <h3 className="text-sm font-semibold text-slate-900">{grp.title}</h3>
                 <div className="mt-3 divide-y divide-slate-100 text-xs">
                   {grp.rows.map((r) => (
-                    <div key={r.id} className="py-2.5">
-                      <div className="font-medium text-slate-900">{r.name}</div>
-                      <div className="text-slate-500 mt-0.5">{r.sub}</div>
+                    <div key={r.id} className="py-2.5 flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="font-medium text-slate-900">{r.name}</div>
+                        <div className="text-slate-500 mt-0.5">{r.sub}</div>
+                      </div>
+                      {r.badge && (
+                        <span className={`px-2 py-0.5 rounded border text-[10px] font-bold shrink-0 ${r.badge.cls}`}>
+                          {r.badge.label}
+                        </span>
+                      )}
                     </div>
                   ))}
                   {grp.rows.length === 0 && <p className="py-3 text-slate-500">None registered yet.</p>}

@@ -1,7 +1,8 @@
-import { apiUrl, getApiCredentialsMode } from '../config/runtime.ts';
+import { apiUrl, getApiConfigError, getApiCredentialsMode } from '../config/runtime.ts';
 
 export type AppAuthRole =
   | 'super_admin'
+  | 'school_owner'
   | 'principal'
   | 'admin'
   | 'teacher'
@@ -180,6 +181,38 @@ export interface SchoolRegistrationRequestItem {
   updatedAt: string;
 }
 
+const ALLOWED_AUTH_ROLES = new Set<AppAuthRole>([
+  'super_admin',
+  'school_owner',
+  'principal',
+  'admin',
+  'teacher',
+  'driver',
+  'conductor',
+  'school_staff',
+  'parent',
+]);
+
+export function isValidAuthUser(candidate: unknown): candidate is AuthUser {
+  if (!candidate || typeof candidate !== 'object') return false;
+  const u = candidate as Record<string, unknown>;
+  return (
+    typeof u.userId === 'string' &&
+    u.userId.trim().length > 0 &&
+    typeof u.role === 'string' &&
+    ALLOWED_AUTH_ROLES.has(u.role as AppAuthRole)
+  );
+}
+
+function assertValidAuthUser(candidate: unknown, context: string): AuthUser {
+  if (!isValidAuthUser(candidate)) {
+    throw new Error(
+      `Invalid authentication response from server during ${context}. Please verify your backend URL (VITE_API_BASE_URL) and try again.`
+    );
+  }
+  return candidate;
+}
+
 // Bearer token strictly held in JS memory (never localStorage or sessionStorage)
 let inMemoryAccessToken: string | null = null;
 
@@ -192,6 +225,11 @@ export function clearMemoryToken(): void {
 }
 
 async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const configError = getApiConfigError();
+  if (configError) {
+    throw new Error(configError);
+  }
+
   const headers = new Headers(init.headers);
   if (!headers.has('Content-Type') && init.body) {
     headers.set('Content-Type', 'application/json');
@@ -201,14 +239,37 @@ async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
     headers.set('Authorization', `Bearer ${inMemoryAccessToken}`);
   }
 
-  const res = await fetch(apiUrl(path), {
-    ...init,
-    headers,
-    credentials: getApiCredentialsMode(),
-    cache: 'no-store',
-  });
+  let res: Response;
+  try {
+    res = await fetch(apiUrl(path), {
+      ...init,
+      headers,
+      credentials: getApiCredentialsMode(),
+      cache: 'no-store',
+    });
+  } catch {
+    throw new Error(
+      'Unable to reach TrackMyBus backend server. Please check your internet connection and backend URL.'
+    );
+  }
 
-  const payload = (await res.json().catch(() => ({}))) as { error?: string } & T;
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  const isJson = contentType.includes('application/json');
+  if (!isJson) {
+    if (!res.ok) {
+      throw new Error(`Server error (${res.status}). Please try again later.`);
+    }
+    throw new Error(
+      'TrackMyBus backend returned an unexpected non-JSON response (HTML). This usually means VITE_API_BASE_URL is missing or pointing to the wrong server.'
+    );
+  }
+
+  const payload = (await res.json().catch(() => null)) as ({ error?: string } & T) | null;
+  if (!payload || typeof payload !== 'object') {
+    throw new Error(
+      `Invalid response payload from server (${res.status}). Please verify backend configuration.`
+    );
+  }
   if (!res.ok) {
     throw new Error(payload.error || `Request failed (${res.status})`);
   }
@@ -226,26 +287,32 @@ export async function bootstrapFirstAdmin(input: {
   password: string;
   email?: string;
 }): Promise<AuthUser> {
-  const data = await apiRequest<{ user: AuthUser; accessToken: string }>('/api/auth/bootstrap-admin', {
+  const data = await apiRequest<{ user?: unknown; accessToken?: string }>('/api/auth/bootstrap-admin', {
     method: 'POST',
     body: JSON.stringify(input),
   });
-  inMemoryAccessToken = data.accessToken;
-  return data.user;
+  const user = assertValidAuthUser(data.user, 'admin setup');
+  inMemoryAccessToken = typeof data.accessToken === 'string' ? data.accessToken : null;
+  return user;
 }
 
 export async function loginWithCredentials(userId: string, password: string): Promise<AuthUser> {
-  const data = await apiRequest<{ user: AuthUser; accessToken: string }>('/api/auth/login', {
+  const data = await apiRequest<{ user?: unknown; accessToken?: string }>('/api/auth/login', {
     method: 'POST',
     body: JSON.stringify({ userId, password }),
   });
-  inMemoryAccessToken = data.accessToken;
-  return data.user;
+  const user = assertValidAuthUser(data.user, 'login');
+  inMemoryAccessToken = typeof data.accessToken === 'string' && data.accessToken ? data.accessToken : null;
+  return user;
 }
 
 export async function restoreSession(): Promise<AuthUser | null> {
   try {
-    const data = await apiRequest<{ user: AuthUser }>('/api/auth/session');
+    const data = await apiRequest<{ user?: unknown }>('/api/auth/session');
+    if (!isValidAuthUser(data.user)) {
+      inMemoryAccessToken = null;
+      return null;
+    }
     return data.user;
   } catch {
     inMemoryAccessToken = null;
@@ -265,11 +332,11 @@ export async function changeOwnPassword(
   currentPassword: string,
   newPassword: string
 ): Promise<AuthUser> {
-  const data = await apiRequest<{ user: AuthUser }>('/api/auth/change-password', {
+  const data = await apiRequest<{ user?: unknown }>('/api/auth/change-password', {
     method: 'POST',
     body: JSON.stringify({ currentPassword, newPassword }),
   });
-  return data.user;
+  return assertValidAuthUser(data.user, 'password change');
 }
 
 // Hidden Super Admin auth APIs
@@ -283,21 +350,23 @@ export async function bootstrapSuperAdmin(input: {
   password: string;
   email?: string;
 }): Promise<AuthUser> {
-  const data = await apiRequest<{ user: AuthUser; accessToken: string }>('/api/super-admin/bootstrap', {
+  const data = await apiRequest<{ user?: unknown; accessToken?: string }>('/api/super-admin/bootstrap', {
     method: 'POST',
     body: JSON.stringify(input),
   });
-  inMemoryAccessToken = data.accessToken;
-  return data.user;
+  const user = assertValidAuthUser(data.user, 'super admin setup');
+  inMemoryAccessToken = typeof data.accessToken === 'string' ? data.accessToken : null;
+  return user;
 }
 
 export async function loginAsSuperAdmin(userId: string, password: string): Promise<AuthUser> {
-  const data = await apiRequest<{ user: AuthUser; accessToken: string }>('/api/super-admin/login', {
+  const data = await apiRequest<{ user?: unknown; accessToken?: string }>('/api/super-admin/login', {
     method: 'POST',
     body: JSON.stringify({ userId, password }),
   });
-  inMemoryAccessToken = data.accessToken;
-  return data.user;
+  const user = assertValidAuthUser(data.user, 'super admin login');
+  inMemoryAccessToken = typeof data.accessToken === 'string' ? data.accessToken : null;
+  return user;
 }
 
 // Super Admin Platform Management APIs
@@ -514,9 +583,189 @@ export async function fetchTenantAuditLogs(): Promise<PlatformAuditLogItem[]> {
 
 export async function deleteManagedUser(
   userId: string
-): Promise<{ ok: boolean; retiredUserId?: string; preservedChildRecords?: boolean }> {
-  return apiRequest<{ ok: boolean; retiredUserId?: string; preservedChildRecords?: boolean }>(
+): Promise<{
+  ok: boolean;
+  retiredUserId?: string;
+  preservedChildRecords?: boolean;
+  schoolRecordsPreserved?: boolean;
+}> {
+  return apiRequest<{
+    ok: boolean;
+    retiredUserId?: string;
+    preservedChildRecords?: boolean;
+    schoolRecordsPreserved?: boolean;
+  }>(
     `/api/admin/users/${encodeURIComponent(userId)}`,
     { method: 'DELETE' }
   );
 }
+
+// ---------------- BACKUP & RESTORE (Super Admin only) ----------------
+
+export interface BackupMetadata {
+  backupFile: string;
+  kind: 'backup' | 'pre-restore';
+  sizeBytes: number;
+  storesIncluded: string[];
+  createdAt: string;
+}
+
+export interface BackupRestoreResponse {
+  ok: boolean;
+  restoredFrom: string;
+  preRestoreSafetyBackup: string;
+  restoredStores: string[];
+  verification: {
+    passed: boolean;
+    accountsCount: number;
+    retiredUserIdsCount: number;
+    schoolsCount: number;
+    earlyLeaveCount: number;
+    stopChangeCount: number;
+    verifiedAt: string;
+  };
+}
+
+export async function createServerBackup(): Promise<{
+  ok: boolean;
+  backupFile: string;
+  createdAt: string;
+  storesIncluded: string[];
+  totalBackups: number;
+}> {
+  return apiRequest('/api/super-admin/backup', { method: 'POST' });
+}
+
+export async function listServerBackups(): Promise<BackupMetadata[]> {
+  const data = await apiRequest<{ ok: boolean; backups: BackupMetadata[] }>('/api/super-admin/backups');
+  return data.backups || [];
+}
+
+export async function restoreServerBackup(backupFile: string): Promise<BackupRestoreResponse> {
+  return apiRequest<BackupRestoreResponse>('/api/super-admin/backup/restore', {
+    method: 'POST',
+    body: JSON.stringify({ backupFile, confirmRestore: true }),
+  });
+}
+
+// ---------------- TEACHER EARLY LEAVE & SAFE HANDOVER ----------------
+
+export async function fetchEarlyLeaveRequests(schoolId?: string): Promise<import('../types/models.ts').EarlyLeaveRequest[]> {
+  const qs = schoolId ? `?schoolId=${encodeURIComponent(schoolId)}` : '';
+  const data = await apiRequest<{ requests: import('../types/models.ts').EarlyLeaveRequest[] }>(
+    `/api/school/early-leaves${qs}`
+  );
+  return data.requests || [];
+}
+
+export async function createEarlyLeaveRequest(input: {
+  studentId: string;
+  studentName: string;
+  grade?: string;
+  section?: string;
+  busId?: string;
+  parentUserId?: string;
+  guardianName: string;
+  guardianRelation: string;
+  guardianPhone: string;
+  idVerified: boolean;
+  idVerificationNote?: string;
+  pickupTime: string;
+  reason: string;
+  leaveDate: string;
+}): Promise<import('../types/models.ts').EarlyLeaveRequest> {
+  const data = await apiRequest<{ request: import('../types/models.ts').EarlyLeaveRequest }>(
+    '/api/school/early-leaves',
+    { method: 'POST', body: JSON.stringify(input) }
+  );
+  return data.request;
+}
+
+export async function reviewEarlyLeaveRequest(
+  id: string,
+  input: { status: 'approved' | 'handed_over' | 'rejected'; idVerified?: boolean; reviewNote?: string }
+): Promise<import('../types/models.ts').EarlyLeaveRequest> {
+  const data = await apiRequest<{ request: import('../types/models.ts').EarlyLeaveRequest }>(
+    `/api/school/early-leaves/${encodeURIComponent(id)}`,
+    { method: 'PATCH', body: JSON.stringify(input) }
+  );
+  return data.request;
+}
+
+// ---------------- PARENT PERMANENT BUS STOP REQUEST / APPROVAL ----------------
+
+export async function fetchStopChangeRequests(schoolId?: string): Promise<import('../types/models.ts').StopChangeRequest[]> {
+  const qs = schoolId ? `?schoolId=${encodeURIComponent(schoolId)}` : '';
+  const data = await apiRequest<{ requests: import('../types/models.ts').StopChangeRequest[] }>(
+    `/api/school/stop-change-requests${qs}`
+  );
+  return data.requests || [];
+}
+
+export async function createStopChangeRequest(input: {
+  studentId: string;
+  studentName: string;
+  currentPickupStopId: string;
+  currentDropStopId: string;
+  requestedPickupStopId: string;
+  requestedPickupStopName: string;
+  requestedDropStopId: string;
+  requestedDropStopName: string;
+  reason: string;
+}): Promise<import('../types/models.ts').StopChangeRequest> {
+  const data = await apiRequest<{ request: import('../types/models.ts').StopChangeRequest }>(
+    '/api/school/stop-change-requests',
+    { method: 'POST', body: JSON.stringify(input) }
+  );
+  return data.request;
+}
+
+export async function reviewStopChangeRequest(
+  id: string,
+  input: { status: 'approved' | 'rejected'; reviewNote?: string }
+): Promise<import('../types/models.ts').StopChangeRequest> {
+  const data = await apiRequest<{ request: import('../types/models.ts').StopChangeRequest }>(
+    `/api/school/stop-change-requests/${encodeURIComponent(id)}`,
+    { method: 'PATCH', body: JSON.stringify(input) }
+  );
+  return data.request;
+}
+
+// ---------------- PUSH NOTIFICATIONS & QR IDEMPOTENCY ----------------
+
+export async function fetchPushStatus(): Promise<{
+  configured: boolean;
+  mode: string;
+  missingEnvHint: string;
+  registeredDevicesTotal: number;
+}> {
+  return apiRequest('/api/push/status');
+}
+
+export async function registerPushDeviceToken(input: {
+  token: string;
+  platform: 'android' | 'web' | 'ios';
+  deviceLabel?: string;
+}): Promise<{ ok: boolean; registered: boolean }> {
+  return apiRequest('/api/push/register-token', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export async function claimQrIdempotencyKey(idempotencyKey: string): Promise<{ duplicate: boolean }> {
+  try {
+    await apiRequest('/api/school/qr/claim-idempotency', {
+      method: 'POST',
+      body: JSON.stringify({ idempotencyKey }),
+    });
+    return { duplicate: false };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    if (msg.toLowerCase().includes('duplicate')) {
+      return { duplicate: true };
+    }
+    throw err;
+  }
+}
+

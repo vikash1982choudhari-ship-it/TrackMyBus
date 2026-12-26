@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   Bell,
   LocateFixed,
+  MapPin,
   Phone,
   RefreshCw,
   ShieldCheck,
@@ -24,6 +25,10 @@ import {
   getAccuracyLabel,
   requestSingleGpsFix,
 } from '../lib/locationProvider.ts';
+import {
+  createStopChangeRequest,
+  fetchStopChangeRequests,
+} from '../lib/authClient.ts';
 import type { LiveTransportMode } from '../hooks/useLiveSocket.ts';
 import type {
   AppNotification,
@@ -36,6 +41,7 @@ import type {
   Route,
   School,
   Stop,
+  StopChangeRequest,
   Student,
 } from '../types/models.ts';
 
@@ -81,7 +87,26 @@ export function ParentPortal({
   const [pinError, setPinError] = useState<string>('');
   const [locatingParent, setLocatingParent] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [stopRequests, setStopRequests] = useState<StopChangeRequest[]>([]);
+  const [reqStopId, setReqStopId] = useState('');
+  const [reqReason, setReqReason] = useState('');
+  const [reqMsg, setReqMsg] = useState('');
+  const [reqErr, setReqErr] = useState('');
+  const [reqBusy, setReqBusy] = useState(false);
   const [, setClockTick] = useState(0);
+
+  const loadStopRequests = useCallback(async () => {
+    try {
+      const items = await fetchStopChangeRequests();
+      setStopRequests(items);
+    } catch {
+      // ignore offline
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadStopRequests();
+  }, [loadStopRequests]);
 
   // Live-tick every second so "Last GPS: 2s ago" updates in real time
   useEffect(() => {
@@ -514,6 +539,88 @@ export function ParentPortal({
                 </p>
               )}
             </div>
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+            <div className="flex items-center gap-2">
+              <MapPin className="w-4 h-4 text-[#1E3A8A]" />
+              <h3 className="text-sm font-semibold text-slate-900">Permanent Bus Stop Request</h3>
+            </div>
+            <p className="text-[11px] text-slate-600">
+              Current permanent stop: <strong>{pickupStop?.name || child.pickupStopId}</strong>. Any requested change requires Principal approval before taking effect.
+            </p>
+            {reqMsg && <div className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 rounded p-2">{reqMsg}</div>}
+            {reqErr && <div className="text-xs text-red-800 bg-red-50 border border-red-200 rounded p-2">{reqErr}</div>}
+            <form
+              className="space-y-2 text-xs"
+              onSubmit={async (e) => {
+                e.preventDefault();
+                const targetStop = stops.find((s) => s.id === (reqStopId || stops[0]?.id));
+                if (!targetStop) return;
+                setReqBusy(true);
+                setReqErr('');
+                setReqMsg('');
+                try {
+                  await createStopChangeRequest({
+                    studentId: child.id,
+                    studentName: child.fullName,
+                    currentPickupStopId: child.pickupStopId,
+                    currentDropStopId: child.dropStopId,
+                    requestedPickupStopId: targetStop.id,
+                    requestedPickupStopName: targetStop.name,
+                    requestedDropStopId: targetStop.id,
+                    requestedDropStopName: targetStop.name,
+                    reason: reqReason,
+                  });
+                  setReqReason('');
+                  setReqMsg(`Request sent for "${targetStop.name}". Current stop stays active until Principal approves.`);
+                  await loadStopRequests();
+                } catch (err) {
+                  setReqErr(err instanceof Error ? err.message : 'Unable to submit request.');
+                } finally {
+                  setReqBusy(false);
+                }
+              }}
+            >
+              <select
+                value={reqStopId || stops[0]?.id || ''}
+                onChange={(e) => setReqStopId(e.target.value)}
+                className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
+              >
+                {stops.map((st) => (
+                  <option key={st.id} value={st.id}>
+                    {st.name} ({st.code})
+                  </option>
+                ))}
+              </select>
+              <input
+                required
+                placeholder="Reason (e.g., shifted residence)"
+                value={reqReason}
+                onChange={(e) => setReqReason(e.target.value)}
+                className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+              />
+              <button
+                type="submit"
+                disabled={reqBusy || stops.length === 0}
+                className="w-full py-2 text-xs font-semibold bg-slate-900 text-white rounded-lg hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
+              >
+                Request Permanent Stop Change
+              </button>
+            </form>
+            {stopRequests.filter((r) => r.studentId === child.id).length > 0 && (
+              <div className="divide-y divide-slate-100 text-[11px] pt-1">
+                {stopRequests
+                  .filter((r) => r.studentId === child.id)
+                  .slice(0, 4)
+                  .map((r) => (
+                    <div key={r.id} className="py-1.5 flex items-center justify-between gap-2">
+                      <span className="truncate">→ {r.requestedPickupStopName}</span>
+                      <span className="font-bold uppercase text-slate-600">{r.status}</span>
+                    </div>
+                  ))}
+              </div>
+            )}
           </div>
 
           <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">

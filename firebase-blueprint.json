@@ -65,7 +65,7 @@
         "uid": { "type": "string", "maxLength": 128 },
         "userId": { "type": "string", "maxLength": 40 },
         "displayName": { "type": "string", "maxLength": 120 },
-        "role": { "type": "string", "enum": ["principal", "admin", "teacher", "driver", "conductor", "school_staff", "parent"] },
+        "role": { "type": "string", "enum": ["school_owner", "principal", "admin", "teacher", "driver", "conductor", "school_staff", "parent"] },
         "status": { "type": "string", "enum": ["active", "suspended"] },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -514,7 +514,7 @@
       "type": "object",
       "properties": {
         "userId": { "type": "string", "minLength": 3, "maxLength": 40, "pattern": "^[a-zA-Z0-9._\\-]+$" },
-        "role": { "type": "string", "enum": ["principal", "admin", "teacher", "driver", "conductor", "school_staff", "parent"] },
+        "role": { "type": "string", "enum": ["school_owner", "principal", "admin", "teacher", "driver", "conductor", "school_staff", "parent"] },
         "schoolId": { "type": "string", "maxLength": 64 },
         "deletedByUid": { "type": "string", "maxLength": 128 },
         "childRecordsPreserved": { "type": "boolean" },
@@ -532,6 +532,59 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["seeded", "seededByUid", "createdAt"]
+    },
+    "EarlyLeaveRequest": {
+      "title": "EarlyLeaveRequest",
+      "description": "Teacher-submitted student early leave & authorized guardian safe handover request.",
+      "type": "object",
+      "properties": {
+        "schoolId": { "type": "string", "maxLength": 64 },
+        "studentId": { "type": "string", "maxLength": 128 },
+        "studentName": { "type": "string", "maxLength": 120 },
+        "guardianName": { "type": "string", "maxLength": 120 },
+        "guardianRelation": { "type": "string", "maxLength": 60 },
+        "guardianPhone": { "type": "string", "maxLength": 24 },
+        "idVerified": { "type": "boolean" },
+        "pickupTime": { "type": "string", "maxLength": 24 },
+        "reason": { "type": "string", "maxLength": 300 },
+        "leaveDate": { "type": "string", "maxLength": 16 },
+        "status": { "type": "string", "enum": ["pending", "approved", "handed_over", "rejected"] },
+        "busRosterUpdated": { "type": "boolean" },
+        "requestedByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["schoolId", "studentId", "studentName", "guardianName", "guardianRelation", "guardianPhone", "idVerified", "pickupTime", "reason", "leaveDate", "status", "requestedByUid", "createdAt"]
+    },
+    "StopChangeRequest": {
+      "title": "StopChangeRequest",
+      "description": "Parent-requested permanent bus stop change awaiting Principal/Owner approval.",
+      "type": "object",
+      "properties": {
+        "schoolId": { "type": "string", "maxLength": 64 },
+        "studentId": { "type": "string", "maxLength": 128 },
+        "studentName": { "type": "string", "maxLength": 120 },
+        "requestedPickupStopId": { "type": "string", "maxLength": 128 },
+        "requestedDropStopId": { "type": "string", "maxLength": 128 },
+        "reason": { "type": "string", "maxLength": 300 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "requestedByUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["schoolId", "studentId", "studentName", "requestedPickupStopId", "requestedDropStopId", "reason", "status", "requestedByUid", "createdAt"]
+    },
+    "PushToken": {
+      "title": "PushToken",
+      "description": "User-scoped FCM or Web Push registration token.",
+      "type": "object",
+      "properties": {
+        "schoolId": { "type": "string", "maxLength": 64 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "token": { "type": "string", "maxLength": 2048 },
+        "platform": { "type": "string", "enum": ["android", "web", "ios"] },
+        "deviceLabel": { "type": "string", "maxLength": 120 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["schoolId", "uid", "token", "platform", "updatedAt"]
     }
   },
   "firestore": {
@@ -562,6 +615,9 @@
     "/bus_assignments/{assignmentId}": { "schema": { "$ref": "#/entities/BusAssignment" }, "description": "Bus-crew-route schedule" },
     "/audit_logs/{logId}": { "schema": { "$ref": "#/entities/AuditLog" }, "description": "Immutable audit trail" },
     "/settings/{settingId}": { "schema": { "$ref": "#/entities/AppSetting" }, "description": "Map provider and GPS config" },
-    "/meta/{docId}": { "schema": { "$ref": "#/entities/MetaSentinel" }, "description": "One-time setup sentinel" }
+    "/meta/{docId}": { "schema": { "$ref": "#/entities/MetaSentinel" }, "description": "One-time setup sentinel" },
+    "/early_leave_requests/{reqId}": { "schema": { "$ref": "#/entities/EarlyLeaveRequest" }, "description": "Teacher early leave & safe guardian handover records" },
+    "/stop_change_requests/{reqId}": { "schema": { "$ref": "#/entities/StopChangeRequest" }, "description": "Parent permanent bus stop change requests" },
+    "/push_tokens/{tokenId}": { "schema": { "$ref": "#/entities/PushToken" }, "description": "User-scoped FCM/Web Push device tokens" }
   }
 }

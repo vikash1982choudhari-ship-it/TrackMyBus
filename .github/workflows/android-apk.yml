@@ -30,6 +30,7 @@ jobs:
       VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
       VITE_WS_BASE_URL: ${{ secrets.VITE_WS_BASE_URL }}
       VITE_OTA_MANIFEST_URL: ${{ secrets.VITE_OTA_MANIFEST_URL }}
+      VITE_FCM_VAPID_KEY: ${{ secrets.VITE_FCM_VAPID_KEY }}
       VITE_OSM_TILE_URL: ${{ vars.VITE_OSM_TILE_URL || 'https://tile.openstreetmap.org/{z}/{x}/{y}.png' }}
       VITE_OSRM_BASE_URL: ${{ vars.VITE_OSRM_BASE_URL || 'https://router.project-osrm.org' }}
       VITE_APP_CHANNEL: ${{ inputs.release_channel || 'production' }}
@@ -97,6 +98,24 @@ jobs:
       - name: TypeScript check (lint)
         run: npm run lint
 
+      - name: Validate production backend URL for Android APK
+        run: |
+          if [ "${{ inputs.release_channel || 'production' }}" = "production" ]; then
+            if [ -z "${VITE_API_BASE_URL}" ]; then
+              echo "::error::VITE_API_BASE_URL secret is empty! An APK built without VITE_API_BASE_URL calls https://localhost/api and fails login."
+              exit 1
+            fi
+            if ! echo "${VITE_API_BASE_URL}" | grep -qE '^https://'; then
+              echo "::error::VITE_API_BASE_URL must start with https:// for Android APK builds (got: ${VITE_API_BASE_URL})."
+              exit 1
+            fi
+            if echo "${VITE_API_BASE_URL}" | grep -qiE '://(localhost|127\.0\.0\.1)'; then
+              echo "::error::VITE_API_BASE_URL must NOT point to localhost or 127.0.0.1 in Android APK builds."
+              exit 1
+            fi
+            echo "Verified VITE_API_BASE_URL is configured with HTTPS."
+          fi
+
       - name: Build production web assets
         run: npm run build
 
@@ -107,10 +126,77 @@ jobs:
           fi
           npx cap sync android
 
+      - name: Prepare optional Firebase google-services.json for native FCM
+        id: fcm
+        env:
+          GS_B64: ${{ secrets.ANDROID_GOOGLE_SERVICES_JSON_BASE64 }}
+        run: |
+          if [ -n "$GS_B64" ]; then
+            if ! echo "$GS_B64" | base64 -d > android/app/google-services.json || [ ! -s android/app/google-services.json ]; then
+              echo "::error::ANDROID_GOOGLE_SERVICES_JSON_BASE64 could not be decoded into a valid non-empty JSON file."
+              rm -f android/app/google-services.json
+              exit 1
+            fi
+            if ! node -e "JSON.parse(require('fs').readFileSync('android/app/google-services.json','utf8'))"; then
+              echo "::error::Decoded android/app/google-services.json is not valid JSON."
+              rm -f android/app/google-services.json
+              exit 1
+            fi
+            echo "fcm_native=true" >> "$GITHUB_OUTPUT"
+            echo "Decoded android/app/google-services.json — native Firebase Messaging will be wired."
+          else
+            rm -f android/app/google-services.json
+            echo "fcm_native=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::ANDROID_GOOGLE_SERVICES_JSON_BASE64 secret not set — skipping native FCM wiring (APK builds cleanly without fake push)."
+          fi
+
       - name: Apply permanent package ID, permissions, icons & env-based signing
         run: |
           node scripts/configure-android.mjs
           node scripts/sync-version.mjs
+
+      - name: Verify Native Foreground GPS Service & Plugin wiring
+        id: native_gps
+        run: |
+          PKG_DIR="android/app/src/main/java/com/trackmybus/app"
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          for F in TrackMyBusLocationService.kt TrackMyBusBootReceiver.kt TrackMyBusLocationPlugin.kt; do
+            if [ ! -s "$PKG_DIR/$F" ]; then
+              echo "::error::Missing native Kotlin file: $PKG_DIR/$F"
+              exit 1
+            fi
+          done
+          if [ -f "$PKG_DIR/MainActivity.java" ]; then
+            MAIN_ACTIVITY="$PKG_DIR/MainActivity.java"
+          elif [ -f "$PKG_DIR/MainActivity.kt" ]; then
+            MAIN_ACTIVITY="$PKG_DIR/MainActivity.kt"
+          else
+            echo "::error::MainActivity.java / MainActivity.kt not found in $PKG_DIR"
+            exit 1
+          fi
+          if ! grep -q "TrackMyBusLocationPlugin" "$MAIN_ACTIVITY"; then
+            echo "::error::TrackMyBusLocationPlugin is NOT registered in $MAIN_ACTIVITY"
+            exit 1
+          fi
+          for TOKEN in \
+            "TrackMyBusLocationService" \
+            "TrackMyBusBootReceiver" \
+            "android.permission.FOREGROUND_SERVICE_LOCATION" \
+            "android.permission.RECEIVE_BOOT_COMPLETED" \
+            "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"; do
+            if ! grep -q "$TOKEN" "$MANIFEST"; then
+              echo "::error::Missing required token '$TOKEN' in $MANIFEST"
+              exit 1
+            fi
+          done
+          if [ "${{ steps.fcm.outputs.fcm_native }}" = "true" ]; then
+            if ! grep -q "com.google.gms.google-services" android/app/build.gradle; then
+              echo "::error::google-services.json present but com.google.gms.google-services plugin missing from android/app/build.gradle"
+              exit 1
+            fi
+          fi
+          echo "verified=true" >> "$GITHUB_OUTPUT"
+          echo "Verified TrackMyBusLocationService, BootReceiver, Plugin registration, and manifest permissions."
 
       - name: Check signing secrets & prepare ephemeral keystore
         id: signing
@@ -232,9 +318,11 @@ jobs:
           cat android/gradle/wrapper/gradle-wrapper.properties 2>/dev/null || true
           grep -nE 'namespace|applicationId|compileSdk|minSdk|versionCode|versionName|minifyEnabled' android/app/build.gradle 2>/dev/null || true
 
-      - name: Always wipe ephemeral keystore from runner
+      - name: Always wipe ephemeral keystore and google-services.json from runner
         if: always()
-        run: rm -f "$RUNNER_TEMP/trackmybus-release.jks"
+        run: |
+          rm -f "$RUNNER_TEMP/trackmybus-release.jks"
+          rm -f "android/app/google-services.json"
 
       - name: Upload TrackMyBus APK ZIP Artifact (30 days)
         id: upload_apk
@@ -294,6 +382,8 @@ jobs:
           APK_RELEASE_OUTCOME: ${{ steps.apk_release.outcome }}
           SIGN_STATUS: ${{ steps.gradle.outputs.sign_status }}
           SIG_VERIFIED: ${{ steps.gradle.outputs.signature_verified }}
+          NATIVE_GPS_VERIFIED: ${{ steps.native_gps.outputs.verified }}
+          FCM_NATIVE: ${{ steps.fcm.outputs.fcm_native }}
           ZIP_FILE: ${{ steps.gradle.outputs.zip_file }}
           ZIP_SIZE: ${{ steps.gradle.outputs.zip_size }}
           ZIP_SHA256: ${{ steps.gradle.outputs.zip_sha256 }}
@@ -312,6 +402,16 @@ jobs:
             echo "| Version Code | \`${{ steps.ver.outputs.version_code || 'n/a' }}\` |"
             echo "| APK File | \`${APK_FILE:-not built}\` |"
             echo "| ZIP File | \`${ZIP_FILE:-not built}\` (${ZIP_SIZE:-n/a}) |"
+            if [ "$NATIVE_GPS_VERIFIED" = "true" ]; then
+              echo "| Native Foreground GPS | ✅ verified in manifest & MainActivity |"
+            else
+              echo "| Native Foreground GPS | ❌ not verified |"
+            fi
+            if [ "$FCM_NATIVE" = "true" ]; then
+              echo "| FCM google-services.json | ✅ configured (Gradle plugin applied) |"
+            else
+              echo "| FCM google-services.json | ⚠️ not configured (native FCM skipped) |"
+            fi
             if [ "$SIGN_STATUS" = "signed_release" ]; then
               echo "| Signing Status | ✅ **Signed Release APK** (apksigner: \`${SIG_VERIFIED:-n/a}\`) — Production-Ready |"
             elif [ "$SIGN_STATUS" = "debug_unsigned_test" ]; then
@@ -341,5 +441,9 @@ jobs:
             if [ -n "$MISSING_SIGNING" ]; then
               echo ""
               echo "> ⚠️ **Missing Signing Secrets (for Signed Production Release APK):** \`${MISSING_SIGNING}\`"
+            fi
+            if [ "$FCM_NATIVE" != "true" ]; then
+              echo ""
+              echo "> ℹ️ **Optional Native FCM Secret Missing:** \`ANDROID_GOOGLE_SERVICES_JSON_BASE64\` (required only for background Android push notifications)."
             fi
           } >> "$GITHUB_STEP_SUMMARY"

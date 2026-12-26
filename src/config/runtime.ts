@@ -66,6 +66,33 @@ export function getOtaManifestUrl(): string {
   return '';
 }
 
+export function isNativePlatform(): boolean {
+  if (typeof window === 'undefined') return false;
+  const proto = window.location.protocol;
+  if (proto === 'capacitor:' || proto === 'ionic:') return true;
+  const cap = (window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor;
+  return typeof cap?.isNativePlatform === 'function' ? Boolean(cap.isNativePlatform()) : false;
+}
+
+export function isApiBaseConfigured(): boolean {
+  if (!isNativePlatform()) return true;
+  if (!API_BASE_URL) return false;
+  try {
+    const parsed = new URL(API_BASE_URL);
+    const host = parsed.hostname.toLowerCase();
+    return host !== 'localhost' && host !== '127.0.0.1';
+  } catch {
+    return false;
+  }
+}
+
+export function getApiConfigError(): string | null {
+  if (!isApiBaseConfigured()) {
+    return 'Production backend URL (VITE_API_BASE_URL) is not configured for this Android APK build. Rebuild the APK with your live HTTPS backend URL.';
+  }
+  return null;
+}
+
 export function getApiCredentialsMode(): RequestCredentials {
   return isCrossOriginApi() ? 'include' : 'same-origin';
 }

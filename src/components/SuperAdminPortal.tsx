@@ -8,6 +8,7 @@ import {
   BusFront,
   CheckCircle2,
   ClipboardList,
+  Database,
   Edit3,
   Eye,
   EyeOff,
@@ -20,8 +21,10 @@ import {
   LogOut,
   PlusCircle,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   User as UserIcon,
+  UserPlus,
   Users,
   X,
   XCircle,
@@ -39,18 +42,24 @@ import {
 import {
   approveRegistrationRequest,
   bootstrapSuperAdmin,
+  createManagedUser,
   createSchoolWithPrincipal,
+  createServerBackup,
   fetchRegistrationRequests,
   fetchSuperAdminOverview,
   fetchSuperAdminStatus,
   fetchSystemAuditLogs,
+  listServerBackups,
   loginAsSuperAdmin,
   logoutSession,
   rejectRegistrationRequest,
+  restoreServerBackup,
   savePlatformSettings,
   updateManagedSchool,
   updateManagedUser,
   type AuthUser,
+  type BackupMetadata,
+  type BackupRestoreResponse,
   type ManagedSchool,
   type PlatformAuditLogItem,
   type PlatformSettings,
@@ -65,7 +74,7 @@ import { SchoolBusMapMarker } from './map/SchoolBusMapMarker.tsx';
 import { formatRelativeTime, getGpsFreshness } from '../lib/geo.ts';
 import type { AppSetting, Bus, LiveGpsPacket, Route, Stop } from '../types/models.ts';
 
-type SuperTab = 'overview' | 'requests' | 'schools' | 'reports' | 'settings' | 'audit';
+type SuperTab = 'overview' | 'requests' | 'schools' | 'reports' | 'settings' | 'backups' | 'audit';
 
 interface SuperAdminPortalProps {
   currentUser: AuthUser | null;
@@ -99,6 +108,7 @@ const NAV_ITEMS: { id: SuperTab; label: string; icon: typeof LayoutDashboard }[]
   { id: 'schools', label: 'School Management', icon: Building2 },
   { id: 'reports', label: 'School-Wise Reports', icon: FileBarChart2 },
   { id: 'settings', label: 'Platform & Map Settings', icon: Globe2 },
+  { id: 'backups', label: 'Backup & Restore', icon: Database },
   { id: 'audit', label: 'System Audit Logs', icon: History },
 ];
 
@@ -204,6 +214,26 @@ export function SuperAdminPortal({
   const [requestPlanById, setRequestPlanById] = useState<Record<string, 'starter' | 'standard' | 'enterprise'>>({});
   const [requestNoteById, setRequestNoteById] = useState<Record<string, string>>({});
 
+  // Backup & Restore state
+  const [backups, setBackups] = useState<BackupMetadata[]>([]);
+  const [backupsLoading, setBackupsLoading] = useState(false);
+  const [creatingBackup, setCreatingBackup] = useState(false);
+  const [restoreTarget, setRestoreTarget] = useState<BackupMetadata | null>(null);
+  const [restoringBackup, setRestoringBackup] = useState(false);
+  const [lastRestoreResult, setLastRestoreResult] = useState<BackupRestoreResponse | null>(null);
+
+  // Create School Owner modal state
+  const [ownerSchool, setOwnerSchool] = useState<ManagedSchool | null>(null);
+  const [ownerForm, setOwnerForm] = useState({
+    userId: '',
+    displayName: '',
+    email: '',
+    phone: '',
+    password: '',
+  });
+  const [showOwnerPass, setShowOwnerPass] = useState(false);
+  const [savingOwner, setSavingOwner] = useState(false);
+
   useEffect(() => {
     if (isSuperAuthed) return;
     let active = true;
@@ -264,11 +294,25 @@ export function SuperAdminPortal({
     }
   }, [isSuperAuthed]);
 
+  const loadBackups = useCallback(async () => {
+    if (!isSuperAuthed) return;
+    setBackupsLoading(true);
+    try {
+      const list = await listServerBackups();
+      setBackups(list);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load server backups.');
+    } finally {
+      setBackupsLoading(false);
+    }
+  }, [isSuperAuthed]);
+
   useEffect(() => {
     if (!isSuperAuthed) return;
     void loadOverview();
     void loadLogs('');
     void loadRequests();
+    void loadBackups();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isSuperAuthed]);
 
@@ -543,6 +587,88 @@ export function SuperAdminPortal({
       setError(err instanceof Error ? err.message : 'Failed to save platform settings.');
     } finally {
       setSavingSettings(false);
+    }
+  };
+
+  const handleCreateBackup = async () => {
+    setError('');
+    setNotice('');
+    setCreatingBackup(true);
+    try {
+      const res = await createServerBackup();
+      setNotice(`Backup created: ${res.backupFile} (${res.storesIncluded.join(', ')})`);
+      await Promise.all([loadBackups(), loadLogs()]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Backup creation failed.');
+    } finally {
+      setCreatingBackup(false);
+    }
+  };
+
+  const handleConfirmRestore = async () => {
+    if (!restoreTarget) return;
+    setError('');
+    setNotice('');
+    setRestoringBackup(true);
+    try {
+      const res = await restoreServerBackup(restoreTarget.backupFile);
+      setLastRestoreResult(res);
+      setRestoreTarget(null);
+      setNotice(
+        `Restored from ${res.restoredFrom}. Safety pre-restore snapshot saved as ${res.preRestoreSafetyBackup}.`
+      );
+      await Promise.all([loadBackups(), loadOverview(), loadLogs()]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Backup restore failed.');
+    } finally {
+      setRestoringBackup(false);
+    }
+  };
+
+  const openOwnerModal = (school: ManagedSchool) => {
+    setError('');
+    setNotice('');
+    setOwnerSchool(school);
+    setOwnerForm({
+      userId: `owner.${school.code.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 12)}`,
+      displayName: '',
+      email: school.email || '',
+      phone: school.contactNumber || '',
+      password: '',
+    });
+    setShowOwnerPass(false);
+  };
+
+  const handleCreateSchoolOwner = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!ownerSchool) return;
+    if (ownerForm.password.length < 8) {
+      setError('School Owner password must be at least 8 characters.');
+      return;
+    }
+    setSavingOwner(true);
+    setError('');
+    setNotice('');
+    try {
+      const created = await createManagedUser({
+        userId: ownerForm.userId.trim(),
+        displayName: ownerForm.displayName.trim(),
+        role: 'school_owner',
+        schoolId: ownerSchool.schoolId,
+        password: ownerForm.password,
+        email: ownerForm.email.trim() || undefined,
+        phone: ownerForm.phone.trim() || undefined,
+        mustChangePassword: false,
+      });
+      setOwnerSchool(null);
+      setNotice(
+        `School Owner "${created.userId}" created for "${ownerSchool.name}". Owner holds permanent control over school records and can manage Principals.`
+      );
+      await Promise.all([loadOverview(), loadLogs()]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not create School Owner account.');
+    } finally {
+      setSavingOwner(false);
     }
   };
 
@@ -1907,6 +2033,15 @@ export function SuperAdminPortal({
                                 </button>
                                 <button
                                   type="button"
+                                  onClick={() => openOwnerModal(s)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-blue-200 bg-blue-50/70 text-[#1E3A8A] hover:bg-blue-100 font-medium cursor-pointer"
+                                  title="Create School Owner account"
+                                >
+                                  <UserPlus className="w-3 h-3" />
+                                  Owner
+                                </button>
+                                <button
+                                  type="button"
                                   onClick={() => openPrincipalPasswordModal(s)}
                                   className="px-2.5 py-1 rounded-md border border-slate-200 text-slate-700 hover:bg-blue-50 hover:text-[#1D4ED8] font-medium cursor-pointer"
                                 >
@@ -2257,6 +2392,133 @@ export function SuperAdminPortal({
                 </button>
               </div>
             </form>
+          )}
+
+          {/* BACKUP & RESTORE TAB */}
+          {activeTab === 'backups' && (
+            <div className="space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h2 className="font-display text-base font-bold text-slate-900">
+                    Server Backup &amp; Verified Restore
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    Every restore validates auth-store integrity, automatically saves a mandatory pre-restore safety backup, reloads live memory, and verifies record counts.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void loadBackups()}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${backupsLoading ? 'animate-spin' : ''}`} />
+                    Refresh List
+                  </button>
+                  <button
+                    type="button"
+                    disabled={creatingBackup}
+                    onClick={() => void handleCreateBackup()}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs font-semibold disabled:opacity-60 cursor-pointer"
+                  >
+                    <Database className="w-3.5 h-3.5" />
+                    {creatingBackup ? 'Creating Backup...' : 'Create Backup Now'}
+                  </button>
+                </div>
+              </div>
+
+              {lastRestoreResult && (
+                <div className="rounded-2xl border border-emerald-200 bg-emerald-50 p-4 space-y-2 text-xs text-emerald-950">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold flex items-center gap-1.5">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-700" />
+                      Post-Restore Verification Passed
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setLastRestoreResult(null)}
+                      className="text-emerald-700 font-semibold cursor-pointer"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 pt-1 tabular-nums">
+                    <div>Accounts: <strong>{lastRestoreResult.verification.accountsCount}</strong></div>
+                    <div>Retired IDs: <strong>{lastRestoreResult.verification.retiredUserIdsCount}</strong></div>
+                    <div>Schools: <strong>{lastRestoreResult.verification.schoolsCount}</strong></div>
+                    <div>Early Leaves: <strong>{lastRestoreResult.verification.earlyLeaveCount}</strong></div>
+                    <div>Stop Requests: <strong>{lastRestoreResult.verification.stopChangeCount}</strong></div>
+                  </div>
+                  <div className="text-[11px] text-emerald-800 font-mono">
+                    Restored: {lastRestoreResult.restoredFrom} · Safety Snapshot: {lastRestoreResult.preRestoreSafetyBackup}
+                  </div>
+                </div>
+              )}
+
+              <div className="rounded-2xl bg-white border border-slate-200 overflow-hidden">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200 text-[10px] uppercase tracking-wider text-slate-500">
+                        <th className="py-3 px-4 font-semibold">Snapshot File</th>
+                        <th className="py-3 px-4 font-semibold">Type</th>
+                        <th className="py-3 px-4 font-semibold">Stores Included</th>
+                        <th className="py-3 px-4 font-semibold">Size</th>
+                        <th className="py-3 px-4 font-semibold">Created</th>
+                        <th className="py-3 px-4 font-semibold text-right">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {backups.length === 0 ? (
+                        <tr>
+                          <td colSpan={6} className="py-10 text-center text-slate-500">
+                            No server backups recorded yet. Click "Create Backup Now" to capture a snapshot.
+                          </td>
+                        </tr>
+                      ) : (
+                        backups.map((b) => (
+                          <tr key={b.backupFile} className="hover:bg-slate-50/70">
+                            <td className="py-3 px-4 font-mono font-semibold text-slate-900">
+                              {b.backupFile}
+                            </td>
+                            <td className="py-3 px-4">
+                              <span
+                                className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                                  b.kind === 'pre-restore'
+                                    ? 'bg-amber-100 text-amber-800'
+                                    : 'bg-blue-100 text-[#1E3A8A]'
+                                }`}
+                              >
+                                {b.kind === 'pre-restore' ? 'Safety Snapshot' : 'Manual Backup'}
+                              </span>
+                            </td>
+                            <td className="py-3 px-4 text-slate-600 font-mono text-[11px]">
+                              {b.storesIncluded.join(', ')}
+                            </td>
+                            <td className="py-3 px-4 tabular-nums text-slate-600">
+                              {(b.sizeBytes / 1024).toFixed(1)} KB
+                            </td>
+                            <td className="py-3 px-4 text-slate-600 whitespace-nowrap tabular-nums">
+                              {new Date(b.createdAt).toLocaleString('en-IN')}
+                            </td>
+                            <td className="py-3 px-4 text-right whitespace-nowrap">
+                              <button
+                                type="button"
+                                onClick={() => setRestoreTarget(b)}
+                                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100 font-semibold cursor-pointer"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                                Restore
+                              </button>
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
           )}
 
           {/* SYSTEM AUDIT LOGS TAB */}
@@ -2633,6 +2895,172 @@ export function SuperAdminPortal({
                   className="px-5 py-2 rounded-xl bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs font-semibold disabled:opacity-60 cursor-pointer"
                 >
                   {savingPrincipalPass ? 'Saving...' : 'Update Password'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Restore Backup Confirmation Modal */}
+      {restoreTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[2px] flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white border border-slate-200 shadow-2xl p-6 space-y-4">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h2 className="font-display text-base font-bold text-amber-900">
+                  Confirm Backup Restore
+                </h2>
+                <p className="text-xs font-mono text-slate-600 mt-0.5">{restoreTarget.backupFile}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRestoreTarget(null)}
+                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                aria-label="Close restore modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-700 leading-relaxed">
+              Before restoring, TrackMyBus will automatically create a mandatory <strong>pre-restore safety snapshot</strong> of the current live data. Auth-store integrity will be validated before overwriting, and record counts will be verified after live reload.
+            </p>
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={restoringBackup}
+                onClick={() => setRestoreTarget(null)}
+                className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={restoringBackup}
+                onClick={() => void handleConfirmRestore()}
+                className="px-5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold disabled:opacity-60 cursor-pointer"
+              >
+                {restoringBackup ? 'Restoring & Verifying...' : 'Restore With Safety Backup'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Create School Owner Modal */}
+      {ownerSchool && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[2px] flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white border border-slate-200 shadow-2xl p-6 space-y-4">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h2 className="font-display text-base font-bold text-[#1E3A8A]">
+                  Create School Owner Account
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {ownerSchool.name} ({ownerSchool.code})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setOwnerSchool(null)}
+                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                aria-label="Close owner modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              The <strong>School Owner</strong> sits above the Principal in the school hierarchy. Deleting or replacing a Principal never deletes school data owned by the School Owner.
+            </p>
+            <form onSubmit={handleCreateSchoolOwner} className="space-y-3.5">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Owner User ID *</label>
+                <input
+                  type="text"
+                  required
+                  value={ownerForm.userId}
+                  onChange={(e) => setOwnerForm((f) => ({ ...f, userId: e.target.value }))}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Full Name *</label>
+                <input
+                  type="text"
+                  required
+                  value={ownerForm.displayName}
+                  onChange={(e) => setOwnerForm((f) => ({ ...f, displayName: e.target.value }))}
+                  placeholder="School Owner / Trustee Name"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Email</label>
+                  <input
+                    type="email"
+                    value={ownerForm.email}
+                    onChange={(e) => setOwnerForm((f) => ({ ...f, email: e.target.value }))}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Phone</label>
+                  <input
+                    type="text"
+                    value={ownerForm.phone}
+                    onChange={(e) => setOwnerForm((f) => ({ ...f, phone: e.target.value }))}
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Initial Password *</label>
+                <div className="flex gap-1.5">
+                  <div className="relative flex-1">
+                    <input
+                      type={showOwnerPass ? 'text' : 'password'}
+                      required
+                      minLength={8}
+                      value={ownerForm.password}
+                      onChange={(e) => setOwnerForm((f) => ({ ...f, password: e.target.value }))}
+                      className="w-full rounded-lg border border-slate-300 pl-3 pr-9 py-2 text-sm font-mono"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowOwnerPass((v) => !v)}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                      aria-label={showOwnerPass ? 'Hide password' : 'Show password'}
+                    >
+                      {showOwnerPass ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOwnerForm((f) => ({ ...f, password: generateStrongTempPassword() }));
+                      setShowOwnerPass(true);
+                    }}
+                    className="px-3 rounded-lg border border-slate-300 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    Gen
+                  </button>
+                </div>
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setOwnerSchool(null)}
+                  className="px-4 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingOwner}
+                  className="px-5 py-2 rounded-xl bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs font-semibold disabled:opacity-60 cursor-pointer"
+                >
+                  {savingOwner ? 'Creating...' : 'Create School Owner'}
                 </button>
               </div>
             </form>

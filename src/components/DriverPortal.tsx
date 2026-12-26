@@ -12,6 +12,8 @@ import {
   Smartphone,
   Square,
   Sun,
+  Volume2,
+  VolumeX,
   Wifi,
   WifiOff,
   Wrench,
@@ -32,10 +34,26 @@ import {
   getAccuracyLabel,
   type LocationFix,
 } from '../lib/locationProvider.ts';
+import {
+  getNativeLocationServiceStatus,
+  requestBatteryOptimizationExemption,
+  startNativeForegroundService,
+  stopNativeForegroundService,
+  type NativeServiceStatus,
+} from '../lib/nativeLocationBridge.ts';
+import {
+  HindiVoiceAnnouncer,
+  getStoredVoicePreference,
+  isGpsAccuracyGoodForArrival,
+  isVoiceAnnouncementSupported,
+  matchGeofenceVoiceMilestone,
+  saveVoicePreference,
+} from '../lib/voiceAnnouncements.ts';
 import type { LiveTransportMode, SendGpsPayload, ServerSyncState } from '../hooks/useLiveSocket.ts';
 import { LiveBusMap } from './LiveBusMap.tsx';
 import type {
   AppSetting,
+  AttendanceEvent,
   Bus,
   Driver,
   DriverGpsState,
@@ -74,6 +92,7 @@ interface DriverPortalProps {
   drivers: Driver[];
   trips: Trip[];
   students: Student[];
+  attendance?: AttendanceEvent[];
   livePackets: Record<string, LiveGpsPacket>;
   settings: AppSetting | null;
   transportMode?: LiveTransportMode;
@@ -138,6 +157,7 @@ export function DriverPortal({
   drivers,
   trips,
   students,
+  attendance = [],
   livePackets,
   settings,
   transportMode = 'connecting',
@@ -170,9 +190,20 @@ export function DriverPortal({
   const [delayReason, setDelayReason] = useState('');
   const [delayMinutes, setDelayMinutes] = useState('15');
   const [busy, setBusy] = useState(false);
+  const [voiceEnabled, setVoiceEnabled] = useState<boolean>(() => getStoredVoicePreference());
+  const [endTripModalOpen, setEndTripModalOpen] = useState(false);
+  const [busEmptyConfirmed, setBusEmptyConfirmed] = useState(false);
+  const [nativeStatus, setNativeStatus] = useState<NativeServiceStatus>({
+    pluginAvailable: false,
+    active: false,
+    ignoringBatteryOptimizations: false,
+    queuedCount: 0,
+  });
   const [, setClockTick] = useState(0);
 
   const locationProviderRef = useRef<BrowserGeolocationProvider | null>(null);
+  const voiceAnnouncerRef = useRef<HindiVoiceAnnouncer | null>(null);
+  const voiceEnabledRef = useRef<boolean>(voiceEnabled);
   const lastDbWriteRef = useRef<number>(0);
   const lastRealSendRef = useRef<number>(0);
   const firstRealFixRef = useRef<boolean>(true);
@@ -180,10 +211,15 @@ export function DriverPortal({
   const wakeLockRef = useRef<WakeLockSentinelLike | null>(null);
   const activeTripRef = useRef<Trip | undefined>(undefined);
   const busRef = useRef<Bus | undefined>(undefined);
+  const orderedStopsRef = useRef<Stop[]>([]);
 
   if (!locationProviderRef.current) {
     locationProviderRef.current = new BrowserGeolocationProvider();
   }
+  if (!voiceAnnouncerRef.current) {
+    voiceAnnouncerRef.current = new HindiVoiceAnnouncer();
+  }
+  voiceEnabledRef.current = voiceEnabled;
 
   useEffect(() => {
     const id = window.setInterval(() => setClockTick((t) => t + 1), 1000);
@@ -198,6 +234,7 @@ export function DriverPortal({
 
   useEffect(() => {
     void locationProviderRef.current?.checkPermission().then(setPermissionState);
+    void getNativeLocationServiceStatus().then(setNativeStatus);
   }, []);
 
   const activeTrip = trips.find((t) => t.id === selectedTripId) || trips[0];
@@ -211,6 +248,7 @@ export function DriverPortal({
 
   activeTripRef.current = activeTrip;
   busRef.current = bus;
+  orderedStopsRef.current = orderedStops;
 
   const livePkt = bus ? livePackets[bus.id] : undefined;
   const currentLat = livePkt?.lat ?? activeTrip?.currentLat ?? bus?.lastLat ?? orderedStops[0]?.lat;
@@ -244,11 +282,12 @@ export function DriverPortal({
     setWakeLockActive(false);
   }, []);
 
-  // Cleanup geolocation watcher & wake lock on unmount
+  // Cleanup geolocation watcher, wake lock & speech synthesis on unmount
   useEffect(() => {
     return () => {
       gpsActiveRef.current = false;
       locationProviderRef.current?.stopWatching();
+      voiceAnnouncerRef.current?.stop();
       void wakeLockRef.current?.release().catch(() => {});
     };
   }, []);
@@ -419,6 +458,8 @@ export function DriverPortal({
     async (notifyServer = true) => {
       gpsActiveRef.current = false;
       locationProviderRef.current?.stopWatching();
+      await stopNativeForegroundService();
+      setNativeStatus((prev) => ({ ...prev, active: false }));
       await releaseWakeLock();
       setGpsStatus('stopped');
       setWentBackgroundAt(null);
@@ -442,6 +483,18 @@ export function DriverPortal({
     setStatusMessage('Requesting device location permission...');
 
     void acquireWakeLock();
+    if (nativeStatus.pluginAvailable && activeTripRef.current && busRef.current) {
+      void startNativeForegroundService({
+        schoolId: activeTripRef.current.schoolId || schoolId || 'school_primary',
+        busId: busRef.current.id,
+        tripId: activeTripRef.current.id,
+        routeId: activeTripRef.current.routeId,
+      }).then((res) => {
+        if (res.started) {
+          setNativeStatus((prev) => ({ ...prev, active: true }));
+        }
+      });
+    }
 
     locationProviderRef.current?.startWatching({
       onFix: (fix) => {
@@ -455,10 +508,49 @@ export function DriverPortal({
         );
         const isFirst = firstRealFixRef.current;
         firstRealFixRef.current = false;
+
+        // Safe automatic geofence stop detection & Hindi voice announcements
+        let autoNextStopIdx: number | undefined;
+        const currentTripForGeo = activeTripRef.current;
+        const stopsForGeo = orderedStopsRef.current;
+        if (currentTripForGeo && stopsForGeo.length > 0 && currentTripForGeo.status !== 'completed') {
+          const curIdx = Math.max(0, currentTripForGeo.currentStopIndex ?? 0);
+          const accuracyOkForArrival = isGpsAccuracyGoodForArrival(fix.accuracyMeters);
+          for (let i = curIdx; i < stopsForGeo.length; i += 1) {
+            const st = stopsForGeo[i];
+            const dist = distanceMeters(fix.lat, fix.lng, st.lat, st.lng);
+            const milestone = matchGeofenceVoiceMilestone(dist);
+            if (!milestone) continue;
+            // Never announce false arrival or advance stop when GPS accuracy is poor (> 45m)
+            if (milestone === 'arrived' && !accuracyOkForArrival) {
+              continue;
+            }
+            const spoke = voiceAnnouncerRef.current?.announceStopMilestone({
+              tripId: currentTripForGeo.id,
+              stopId: st.id,
+              stopName: st.name,
+              milestone,
+              enabled: voiceEnabledRef.current,
+            });
+            if (spoke) {
+              setStatusMessage(
+                milestone === 'arrived'
+                  ? `Stop reached (GPS ±${fix.accuracyMeters ?? '?'} m): ${st.name}`
+                  : `Approaching ${st.name} (${milestone})`
+              );
+            }
+            if (milestone === 'arrived' && i >= curIdx) {
+              autoNextStopIdx = Math.min(i + 1, stopsForGeo.length - 1);
+            }
+            break;
+          }
+        }
+
         void dispatchGpsPosition(fix.lat, fix.lng, fix.speedKmh, fix.heading, {
           gpsSource: 'device_gps',
           accuracyMeters: fix.accuracyMeters,
           recordedAt: fix.recordedAt,
+          nextStopIndex: autoNextStopIdx,
           resetTrail: isFirst,
         });
       },
@@ -530,18 +622,77 @@ export function DriverPortal({
     }
   };
 
+  // Compute real roster vs trip attendance for End Trip Bus Empty safety check
+  const assignedRoster = bus ? students.filter((s) => s.busId === bus.id && s.status !== 'inactive') : [];
+  const tripAttendance = activeTrip
+    ? attendance.filter((a) => a.tripId === activeTrip.id)
+    : [];
+  const rosterSafetySummary = (() => {
+    const isMorning = activeTrip?.shift !== 'afternoon';
+    const boardStage = isMorning ? 'morning_boarding' : 'afternoon_boarding';
+    const dropStage = isMorning ? 'school_arrival' : 'student_drop';
+    const boardedIds = new Set(tripAttendance.filter((a) => a.stage === boardStage && a.status !== 'missing').map((a) => a.studentId));
+    const droppedIds = new Set(tripAttendance.filter((a) => a.stage === dropStage && a.status !== 'missing').map((a) => a.studentId));
+    const unresolvedStudents = assignedRoster.filter((s) => boardedIds.has(s.id) && !droppedIds.has(s.id));
+    return {
+      totalAssigned: assignedRoster.length,
+      boardedCount: boardedIds.size,
+      droppedCount: droppedIds.size,
+      unresolvedStudents,
+    };
+  })();
+
+  const handleToggleVoice = () => {
+    const next = !voiceEnabled;
+    setVoiceEnabled(next);
+    saveVoicePreference(next);
+    if (!next) {
+      voiceAnnouncerRef.current?.stop();
+    } else if (isVoiceAnnouncementSupported()) {
+      voiceAnnouncerRef.current?.speakText('हिंदी वॉइस अलर्ट चालू हो गया है।');
+    }
+  };
+
+  const handleOpenEndTripModal = () => {
+    setBusEmptyConfirmed(false);
+    setEndTripModalOpen(true);
+  };
+
   const handleEndTrip = async () => {
-    if (!activeTrip || !bus) return;
+    if (!activeTrip || !bus || !busEmptyConfirmed) return;
     setBusy(true);
     gpsActiveRef.current = false;
     locationProviderRef.current?.stopWatching();
+    voiceAnnouncerRef.current?.stop();
     await releaseWakeLock();
     setGpsStatus('stopped');
 
+    const { unresolvedStudents } = rosterSafetySummary;
+
     try {
+      // Never silently mark unresolved students as dropped; alert Principal immediately!
+      if (unresolvedStudents.length > 0) {
+        const names = unresolvedStudents.map((s) => s.fullName).slice(0, 6).join(', ');
+        const extra = unresolvedStudents.length > 6 ? ` (+${unresolvedStudents.length - 6} more)` : '';
+        await createAlert({
+          type: 'missing_student',
+          severity: 'critical',
+          busId: bus.id,
+          tripId: activeTrip.id,
+          lat: currentLat,
+          lng: currentLng,
+          message: `END TRIP SAFETY ALERT: ${bus.busNumber} ended ${activeTrip.shift} trip with ${unresolvedStudents.length} unresolved boarded student(s): ${names}${extra}. Driver checked "Bus Empty Confirmed" — immediate Principal verification required.`,
+          reportedByRole: 'driver',
+          reportedByName: driver?.fullName || userName,
+        }).catch(() => {});
+      }
+
       await updateDoc(doc(db, 'trips', activeTrip.id), {
         status: 'completed',
         endedAt: serverTimestamp(),
+        busEmptyConfirmed: true,
+        busEmptyConfirmedAt: serverTimestamp(),
+        unresolvedStudentCount: unresolvedStudents.length,
         updatedAt: serverTimestamp(),
       }).catch(() => {});
       await updateDoc(doc(db, 'buses', bus.id), {
@@ -558,9 +709,19 @@ export function DriverPortal({
         busId: bus.id,
         tripId: activeTrip.id,
         title: `${bus.busNumber} trip completed`,
-        message: 'Driver ended the route run.',
+        message:
+          unresolvedStudents.length > 0
+            ? `Driver confirmed bus empty. ${unresolvedStudents.length} unresolved student alert sent to Principal.`
+            : 'Driver confirmed bus empty and ended the route run.',
       });
-      setStatusMessage('Trip completed and live GPS sharing stopped.');
+      voiceAnnouncerRef.current?.clearTrip(activeTrip.id);
+      setEndTripModalOpen(false);
+      setBusEmptyConfirmed(false);
+      setStatusMessage(
+        unresolvedStudents.length > 0
+          ? `Trip completed. Critical safety alert sent to Principal for ${unresolvedStudents.length} unresolved student(s).`
+          : 'Trip completed, bus empty confirmed, and live GPS sharing stopped.'
+      );
     } catch (err) {
       setStatusMessage(err instanceof Error ? err.message : 'Could not end trip.');
     } finally {
@@ -728,6 +889,20 @@ export function DriverPortal({
             })}
           </select>
 
+          <button
+            type="button"
+            onClick={handleToggleVoice}
+            title={voiceEnabled ? 'Disable Hindi voice stop alerts' : 'Enable Hindi voice stop alerts'}
+            className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold border rounded-lg cursor-pointer min-h-[44px] ${
+              voiceEnabled
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-800 hover:bg-emerald-100'
+                : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100'
+            }`}
+          >
+            {voiceEnabled ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
+            <span>{voiceEnabled ? 'हिंदी वॉइस: चालू' : 'हिंदी वॉइस: बंद'}</span>
+          </button>
+
           {activeTrip.status === 'scheduled' && (
             <button
               type="button"
@@ -757,7 +932,7 @@ export function DriverPortal({
               <button
                 type="button"
                 disabled={busy}
-                onClick={handleEndTrip}
+                onClick={handleOpenEndTripModal}
                 className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold border border-slate-300 text-slate-800 rounded-lg hover:bg-slate-50 disabled:opacity-40 cursor-pointer min-h-[44px]"
               >
                 <Square className="w-3.5 h-3.5" />
@@ -928,14 +1103,52 @@ export function DriverPortal({
           </div>
         )}
 
-        {(gpsStatus === 'background_paused' || wentBackgroundAt) && (
-          <div className="flex items-start gap-2.5 bg-amber-50 border border-amber-300 text-amber-950 rounded-lg px-3.5 py-2.5 text-xs">
-            <Smartphone className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" />
-            <div>
-              <span className="font-bold">Screen Lock / Background Notice: </span>
-              Mobile screen lock hone ya browser background me jane par browser GPS ruk sakta hai. Continuous live tracking ke liye test ke dauran screen on rakhein. Future native Android app me <code className="font-mono text-[11px]">ForegroundService</code> se background tracking ready hai (<code className="font-mono text-[11px]">LocationProvider</code> interface).
+        {nativeStatus.pluginAvailable ? (
+          <div className="flex flex-wrap items-center justify-between gap-3 bg-emerald-50 border border-emerald-200 text-emerald-950 rounded-lg px-3.5 py-2.5 text-xs">
+            <div className="flex items-start gap-2.5">
+              <Smartphone className="w-4 h-4 shrink-0 mt-0.5 text-emerald-700" />
+              <div>
+                <span className="font-bold">Native Android Foreground GPS Ready: </span>
+                {nativeStatus.active
+                  ? 'Background ForegroundService is running (screen lock & reboot recovery enabled).'
+                  : 'Trip start karne par native background GPS service activate hogi.'}
+                {nativeStatus.queuedCount > 0 && ` (${nativeStatus.queuedCount} offline fixes buffered)`}
+                {nativeStatus.lastSyncAt && (
+                  <div className="text-[11px] text-emerald-800 mt-0.5 font-mono">
+                    Last native sync: {formatRelativeTime(nativeStatus.lastSyncAt)}
+                  </div>
+                )}
+                {nativeStatus.lastError && (
+                  <div className="text-[11px] text-red-700 mt-0.5 font-medium">
+                    Native service alert: {nativeStatus.lastError}
+                  </div>
+                )}
+              </div>
             </div>
+            {!nativeStatus.ignoringBatteryOptimizations && (
+              <button
+                type="button"
+                onClick={() => {
+                  void requestBatteryOptimizationExemption().then(() => {
+                    void getNativeLocationServiceStatus().then(setNativeStatus);
+                  });
+                }}
+                className="px-3 py-1.5 bg-emerald-700 text-white rounded-md font-semibold hover:bg-emerald-800 cursor-pointer whitespace-nowrap shrink-0"
+              >
+                Allow Unrestricted Battery
+              </button>
+            )}
           </div>
+        ) : (
+          (gpsStatus === 'background_paused' || wentBackgroundAt) && (
+            <div className="flex items-start gap-2.5 bg-amber-50 border border-amber-300 text-amber-950 rounded-lg px-3.5 py-2.5 text-xs">
+              <Smartphone className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" />
+              <div>
+                <span className="font-bold">Foreground-Only Browser GPS Notice: </span>
+                Browser mode me screen lock hone ya tab background me jane par GPS ruk sakta hai. Continuous live tracking ke liye screen on rakhein. True background tracking sirf native Android APK ke <code className="font-mono text-[11px]">TrackMyBusLocationService</code> me chalta hai.
+              </div>
+            </div>
+          )
         )}
 
         {statusMessage && (
@@ -1070,6 +1283,114 @@ export function DriverPortal({
           </div>
         </div>
       </div>
+
+      {/* End Trip Bus Empty Safety Confirmation Modal */}
+      {endTripModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="bus-empty-confirm-title"
+        >
+          <div className="w-full max-w-lg bg-white rounded-2xl border border-slate-200 shadow-2xl p-6 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-amber-100 text-amber-800 flex items-center justify-center shrink-0">
+                <ShieldAlert className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 id="bus-empty-confirm-title" className="font-display text-base font-bold text-slate-900">
+                  Trip समाप्त करने से पहले सुरक्षा जाँच (Bus Empty Confirmation)
+                </h3>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  {bus.busNumber} · {activeTrip.shift.toUpperCase()} Trip · कृपया आखिरी सीट तक पूरी बस जाँच लें।
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2.5 text-center">
+              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                <div className="text-lg font-bold text-slate-900 tabular-nums">{rosterSafetySummary.totalAssigned}</div>
+                <div className="text-[11px] text-slate-600">Assigned Roster</div>
+              </div>
+              <div className="rounded-lg border border-blue-200 bg-blue-50 p-3">
+                <div className="text-lg font-bold text-blue-900 tabular-nums">{rosterSafetySummary.boardedCount}</div>
+                <div className="text-[11px] text-blue-800">Boarded</div>
+              </div>
+              <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3">
+                <div className="text-lg font-bold text-emerald-900 tabular-nums">{rosterSafetySummary.droppedCount}</div>
+                <div className="text-[11px] text-emerald-800">
+                  {activeTrip.shift === 'afternoon' ? 'Dropped' : 'School Arrived'}
+                </div>
+              </div>
+            </div>
+
+            {rosterSafetySummary.unresolvedStudents.length > 0 ? (
+              <div className="rounded-xl border border-red-200 bg-red-50 p-3.5 space-y-2">
+                <div className="flex items-center gap-2 text-xs font-bold text-red-900">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>
+                    {rosterSafetySummary.unresolvedStudents.length} बच्चे अभी अनसुलझे (Unresolved) हैं — इन्हें ऑटो-ड्रॉप नहीं किया जाएगा!
+                  </span>
+                </div>
+                <ul className="max-h-28 overflow-y-auto text-xs text-red-800 list-disc pl-5 space-y-0.5">
+                  {rosterSafetySummary.unresolvedStudents.map((s) => (
+                    <li key={s.id}>
+                      <strong>{s.fullName}</strong> (Class {s.grade}-{s.section})
+                    </li>
+                  ))}
+                </ul>
+                <p className="text-[11px] text-red-700">
+                  Trip समाप्त करते ही Principal को तुरंत Critical Safety Alert भेजा जाएगा।
+                </p>
+              </div>
+            ) : (
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-900">
+                सभी बोर्ड किए गए बच्चों की drop/arrival स्थिति दर्ज है। अब अंतिम बार बस खाली होने की पुष्टि करें।
+              </div>
+            )}
+
+            <label className="flex items-start gap-2.5 p-3 rounded-lg border border-slate-200 bg-slate-50 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={busEmptyConfirmed}
+                onChange={(e) => setBusEmptyConfirmed(e.target.checked)}
+                className="mt-0.5 w-4 h-4 accent-slate-900 shrink-0"
+              />
+              <span className="text-xs font-semibold text-slate-900">
+                मैंने पूरी बस की जाँच कर ली है — बस खाली है (Bus Empty Confirmed)
+              </span>
+            </label>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  setEndTripModalOpen(false);
+                  setBusEmptyConfirmed(false);
+                }}
+                className="px-4 py-2 text-xs font-medium text-slate-700 border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer min-h-[42px]"
+              >
+                रद्द करें (Cancel)
+              </button>
+              <button
+                type="button"
+                disabled={busy || !busEmptyConfirmed}
+                onClick={() => void handleEndTrip()}
+                className={`px-4 py-2 text-xs font-semibold text-white rounded-lg cursor-pointer min-h-[42px] disabled:opacity-40 disabled:cursor-not-allowed ${
+                  rosterSafetySummary.unresolvedStudents.length > 0
+                    ? 'bg-red-600 hover:bg-red-700'
+                    : 'bg-slate-900 hover:bg-slate-800'
+                }`}
+              >
+                {rosterSafetySummary.unresolvedStudents.length > 0
+                  ? 'Alert भेजकर Trip समाप्त करें'
+                  : 'पुष्टि करें और Trip समाप्त करें'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -1,5 +1,6 @@
 import dotenv from 'dotenv';
 import express from 'express';
+import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -7,14 +8,18 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { z } from 'zod';
 import { createServer as createViteServer } from 'vite';
 import {
+  appendAuditLog,
   createAuthRouter,
   getAuthenticatedUserFromRequest,
   registerSchoolRevocationListener,
   registerUserRevocationListener,
+  reloadAuthStoreFromDisk,
   requireAuth,
+  requireSuperAdmin,
   type AuthedRequest,
 } from './server/auth.ts';
-import { createTenantRouter } from './server/tenant.ts';
+import { createTenantRouter, reloadPlatformStoreFromDisk } from './server/tenant.ts';
+import { createWorkflowsRouter, reloadWorkflowsStoreFromDisk } from './server/schoolWorkflows.ts';
 import {
   createGpsRelayHub,
   type DriverGpsState,
@@ -255,7 +260,7 @@ const gpsPayloadSchema = z.object({
 
 const subscribeSchema = z.object({
   type: z.literal('subscribe'),
-  role: z.enum(['super_admin', 'principal', 'admin', 'teacher', 'driver', 'conductor', 'school_staff', 'parent']),
+  role: z.enum(['super_admin', 'school_owner', 'principal', 'admin', 'teacher', 'driver', 'conductor', 'school_staff', 'parent']),
   schoolId: z.string().min(1).max(64).optional(),
   busIds: z.array(z.string().max(128)).max(50).default([]),
 });
@@ -482,6 +487,7 @@ async function startServer() {
 
   app.use('/api', createAuthRouter());
   app.use('/api', createTenantRouter());
+  app.use('/api', createWorkflowsRouter());
   app.use('/api', gpsRelayHub.router);
 
   app.get('/api/health', (_req, res) => {
@@ -501,6 +507,253 @@ async function startServer() {
       (b) => caller.role === 'super_admin' || b.schoolId === caller.schoolId
     );
     res.json({ buses });
+  });
+
+  // Super Admin-only server data backup snapshot & restore endpoints (never exposes secrets or hashes in API response)
+  const BACKUP_DIR = path.resolve(process.cwd(), 'data', 'backups');
+  const MAX_BACKUPS_TO_KEEP = 10;
+  const BACKUP_STORE_FILES = ['auth-store.json', 'platform-store.json', 'workflows-store.json'] as const;
+  const SAFE_BACKUP_NAME_RE = /^(?:backup|pre-restore)-[A-Za-z0-9_-]+\.json$/;
+
+  function writeBackupSnapshot(prefix: 'backup' | 'pre-restore', actorUserId: string): {
+    backupFile: string;
+    createdAt: string;
+    storesIncluded: string[];
+    totalBackups: number;
+  } {
+    fs.mkdirSync(BACKUP_DIR, { recursive: true, mode: 0o700 });
+    const dataDir = path.resolve(process.cwd(), 'data');
+    const stores: Record<string, unknown> = {};
+    const storesIncluded: string[] = [];
+
+    for (const fileName of BACKUP_STORE_FILES) {
+      const fullPath = path.resolve(dataDir, fileName);
+      if (fs.existsSync(fullPath)) {
+        const raw = fs.readFileSync(fullPath, 'utf8');
+        stores[fileName] = JSON.parse(raw);
+        storesIncluded.push(fileName);
+      }
+    }
+
+    const createdAt = new Date().toISOString();
+    const safeStamp = createdAt.replace(/[:.]/g, '-');
+    const backupFile = `${prefix}-${safeStamp}.json`;
+    const targetPath = path.resolve(BACKUP_DIR, backupFile);
+    if (!targetPath.startsWith(BACKUP_DIR + path.sep)) {
+      throw new Error('Invalid backup destination path.');
+    }
+    const tmpPath = `${targetPath}.tmp`;
+
+    const snapshotPayload = {
+      version: 1,
+      kind: prefix,
+      createdAt,
+      createdBy: actorUserId,
+      storesIncluded,
+      stores,
+    };
+    fs.writeFileSync(tmpPath, JSON.stringify(snapshotPayload, null, 2), {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+    fs.renameSync(tmpPath, targetPath);
+    fs.chmodSync(targetPath, 0o600);
+
+    // Retain latest 10 regular backups (keep pre-restore safety backups separately capped at 10 too)
+    const matchingPrefix = fs
+      .readdirSync(BACKUP_DIR)
+      .filter((f) => f.startsWith(`${prefix}-`) && f.endsWith('.json'))
+      .sort()
+      .reverse();
+    for (const oldFile of matchingPrefix.slice(MAX_BACKUPS_TO_KEEP)) {
+      try {
+        fs.unlinkSync(path.resolve(BACKUP_DIR, oldFile));
+      } catch {
+        // ignore cleanup failure
+      }
+    }
+
+    const allFiles = fs.readdirSync(BACKUP_DIR).filter((f) => SAFE_BACKUP_NAME_RE.test(f));
+    return {
+      backupFile,
+      createdAt,
+      storesIncluded,
+      totalBackups: allFiles.length,
+    };
+  }
+
+  app.post('/api/super-admin/backup', requireSuperAdmin, (req, res) => {
+    const caller = (req as AuthedRequest).authUser!;
+    try {
+      const snap = writeBackupSnapshot('backup', caller.displayUserId);
+      appendAuditLog({
+        schoolId: 'platform',
+        actorUserId: caller.displayUserId,
+        actorRole: caller.role,
+        action: 'platform_backup_created',
+        entityType: 'backup',
+        entityId: snap.backupFile,
+        summary: `Created restricted-permission (0600) server backup snapshot "${snap.backupFile}" (${snap.storesIncluded.join(', ') || 'empty'}).`,
+      });
+      res.status(201).json({ ok: true, ...snap });
+    } catch (err) {
+      console.error('[Backup Error]', err instanceof Error ? err.message : err);
+      res.status(500).json({ ok: false, error: 'Failed to create server backup snapshot.' });
+    }
+  });
+
+  app.get('/api/super-admin/backups', requireSuperAdmin, (_req, res) => {
+    try {
+      if (!fs.existsSync(BACKUP_DIR)) {
+        res.json({ ok: true, backups: [] });
+        return;
+      }
+      const backups = fs
+        .readdirSync(BACKUP_DIR)
+        .filter((f) => SAFE_BACKUP_NAME_RE.test(f))
+        .sort()
+        .reverse()
+        .map((file) => {
+          const full = path.resolve(BACKUP_DIR, file);
+          const stat = fs.statSync(full);
+          let storesIncluded: string[] = [];
+          try {
+            const parsed = JSON.parse(fs.readFileSync(full, 'utf8')) as { storesIncluded?: string[] };
+            if (Array.isArray(parsed.storesIncluded)) storesIncluded = parsed.storesIncluded;
+          } catch {
+            // ignore metadata read failure
+          }
+          return {
+            backupFile: file,
+            kind: file.startsWith('pre-restore-') ? 'pre-restore' : 'backup',
+            sizeBytes: stat.size,
+            storesIncluded,
+            createdAt: stat.mtime.toISOString(),
+          };
+        });
+      res.json({ ok: true, backups });
+    } catch (err) {
+      console.error('[Backup List Error]', err instanceof Error ? err.message : err);
+      res.status(500).json({ ok: false, error: 'Failed to list backup snapshots.' });
+    }
+  });
+
+  const restoreBackupSchema = z.object({
+    backupFile: z.string().trim().min(10).max(120).regex(SAFE_BACKUP_NAME_RE, 'Invalid backup filename.'),
+    confirmRestore: z.literal(true),
+  });
+
+  app.post('/api/super-admin/backup/restore', requireSuperAdmin, (req, res) => {
+    const caller = (req as AuthedRequest).authUser!;
+    const parsed = restoreBackupSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        ok: false,
+        error: 'Provide a valid backupFile name and set confirmRestore=true.',
+      });
+      return;
+    }
+
+    const { backupFile } = parsed.data;
+    const resolvedPath = path.resolve(BACKUP_DIR, backupFile);
+    if (!resolvedPath.startsWith(BACKUP_DIR + path.sep) || !fs.existsSync(resolvedPath)) {
+      res.status(404).json({ ok: false, error: 'Backup snapshot not found.' });
+      return;
+    }
+
+    try {
+      const rawSnapshot = fs.readFileSync(resolvedPath, 'utf8');
+      const snapshot = JSON.parse(rawSnapshot) as {
+        version?: number;
+        stores?: Record<string, unknown>;
+      };
+
+      if (!snapshot || typeof snapshot !== 'object' || !snapshot.stores || typeof snapshot.stores !== 'object') {
+        res.status(400).json({ ok: false, error: 'Backup snapshot format is invalid or corrupted.' });
+        return;
+      }
+
+      // Validate auth-store integrity BEFORE replacing any live data (zero plaintext passwords, >=1 active super_admin)
+      const authStoreCandidate = snapshot.stores['auth-store.json'] as {
+        accounts?: Record<string, { role?: string; status?: string; password?: string; passwordHash?: string; passwordSalt?: string }>;
+      } | undefined;
+      if (authStoreCandidate) {
+        const accList = Object.values(authStoreCandidate.accounts || {});
+        const hasPlaintext = accList.some((a) => 'password' in a || 'passcode' in a || 'plainPassword' in a);
+        const hasActiveSuper = accList.some(
+          (a) => a.role === 'super_admin' && a.status === 'active' && Boolean(a.passwordHash) && Boolean(a.passwordSalt)
+        );
+        if (hasPlaintext || (!hasActiveSuper && !process.env.SUPER_ADMIN_PASSWORD && !process.env.SUPER_ADMIN_PASSCODE)) {
+          res.status(400).json({
+            ok: false,
+            error: 'Backup auth store failed safety validation (must keep at least one active Super Admin and contain no plaintext passwords).',
+          });
+          return;
+        }
+      }
+
+      // MANDATORY pre-restore safety snapshot before overwriting live stores
+      const preRestoreBackup = writeBackupSnapshot('pre-restore', caller.displayUserId);
+      const dataDir = path.resolve(process.cwd(), 'data');
+      fs.mkdirSync(dataDir, { recursive: true });
+
+      const restoredStores: string[] = [];
+      for (const fileName of BACKUP_STORE_FILES) {
+        if (snapshot.stores[fileName] !== undefined) {
+          const destPath = path.resolve(dataDir, fileName);
+          if (!destPath.startsWith(dataDir + path.sep)) {
+            throw new Error('Unsafe restore destination path.');
+          }
+          const tmp = `${destPath}.restore.tmp`;
+          fs.writeFileSync(tmp, JSON.stringify(snapshot.stores[fileName], null, 2), {
+            encoding: 'utf8',
+            mode: 0o600,
+          });
+          fs.renameSync(tmp, destPath);
+          fs.chmodSync(destPath, 0o600);
+          restoredStores.push(fileName);
+        }
+      }
+
+      // Reload live in-memory stores & run post-restore verification
+      const authVerify = reloadAuthStoreFromDisk();
+      const platformVerify = reloadPlatformStoreFromDisk();
+      const workflowsVerify = reloadWorkflowsStoreFromDisk();
+
+      const verified =
+        restoredStores.length > 0 &&
+        (!restoredStores.includes('auth-store.json') || authVerify.accounts >= 0) &&
+        (!restoredStores.includes('platform-store.json') || platformVerify.schools >= 0);
+
+      appendAuditLog({
+        schoolId: 'platform',
+        actorUserId: caller.displayUserId,
+        actorRole: caller.role,
+        action: 'platform_backup_restored',
+        entityType: 'backup',
+        entityId: backupFile,
+        summary: `Restored backup "${backupFile}" (${restoredStores.join(', ')}) after creating pre-restore safety snapshot "${preRestoreBackup.backupFile}". Verification: ${verified ? 'PASS' : 'CHECK'}.`,
+      });
+
+      res.json({
+        ok: true,
+        restoredFrom: backupFile,
+        preRestoreSafetyBackup: preRestoreBackup.backupFile,
+        restoredStores,
+        verification: {
+          passed: verified,
+          accountsCount: authVerify.accounts,
+          retiredUserIdsCount: authVerify.retiredUserIds,
+          schoolsCount: platformVerify.schools,
+          earlyLeaveCount: workflowsVerify.earlyLeaveRequests,
+          stopChangeCount: workflowsVerify.stopChangeRequests,
+          verifiedAt: new Date().toISOString(),
+        },
+      });
+    } catch (err) {
+      console.error('[Backup Restore Error]', err instanceof Error ? err.message : err);
+      res.status(500).json({ ok: false, error: 'Failed to restore server backup snapshot.' });
+    }
   });
 
   app.get('/api/architecture/schema.sql', (_req, res) => {

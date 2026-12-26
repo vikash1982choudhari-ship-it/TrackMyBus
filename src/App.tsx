@@ -85,6 +85,7 @@ const ADMIN_NAV = [
 
 const ROLE_LABELS: Record<AppAuthRole, string> = {
   super_admin: 'Platform Owner',
+  school_owner: 'School Owner',
   principal: 'Principal',
   admin: 'Administrator',
   teacher: 'Teacher',
@@ -244,7 +245,10 @@ function AppInner() {
     : data.isAdminUser
     ? 'admin'
     : 'parent';
-  const isAdminSession = effectiveRole === 'admin' || effectiveRole === 'principal';
+  const isAdminSession =
+    effectiveRole === 'admin' ||
+    effectiveRole === 'principal' ||
+    effectiveRole === 'school_owner';
 
   // Prevent URL tampering: non-super-admin users can never remain on /super-admin routes
   useEffect(() => {
@@ -263,9 +267,17 @@ function AppInner() {
   // Route automatically to the authenticated role dashboard
   useEffect(() => {
     if (!authReady || !isAuthenticated || effectiveRole === 'super_admin') return;
-    setPortal(effectiveRole === 'principal' ? 'admin' : effectiveRole);
+    setPortal(
+      effectiveRole === 'principal' || effectiveRole === 'school_owner'
+        ? 'admin'
+        : effectiveRole
+    );
     setShowAboutModal(false);
-    if (effectiveRole === 'admin' || effectiveRole === 'principal') {
+    if (
+      effectiveRole === 'admin' ||
+      effectiveRole === 'principal' ||
+      effectiveRole === 'school_owner'
+    ) {
       setAdminSection((prev) => prev || 'dashboard');
     }
   }, [authReady, isAuthenticated, effectiveRole]);
@@ -276,7 +288,9 @@ function AppInner() {
       !authReady ||
       !firebaseUser ||
       !backendUser ||
-      (backendUser.role !== 'principal' && backendUser.role !== 'admin') ||
+      (backendUser.role !== 'school_owner' &&
+        backendUser.role !== 'principal' &&
+        backendUser.role !== 'admin') ||
       data.loading
     ) {
       return;
@@ -426,9 +440,17 @@ function AppInner() {
   }, [socket.lastEvent]);
 
   const handleCredentialLogin = (user: AuthUser) => {
+    if (!user || !user.role || !ROLE_LABELS[user.role]) {
+      setToast('Login response was invalid. Please verify backend configuration and try again.');
+      return;
+    }
     setBackendUser(user);
     if (user.role !== 'super_admin') {
-      setPortal(user.role === 'principal' ? 'admin' : user.role);
+      setPortal(
+        user.role === 'principal' || user.role === 'school_owner'
+          ? 'admin'
+          : user.role
+      );
       setAdminSection('dashboard');
     }
     setShowAboutModal(false);
@@ -850,7 +872,13 @@ function AppInner() {
           ) : portal === 'admin' && isAdminSession ? (
             adminSection === 'dashboard' ? (
               <AdminDashboard
-                roleLabel={effectiveRole === 'principal' ? 'Principal' : 'School Admin'}
+                roleLabel={
+                  effectiveRole === 'school_owner'
+                    ? 'School Owner'
+                    : effectiveRole === 'principal'
+                    ? 'Principal'
+                    : 'School Admin'
+                }
                 schoolName={effectiveAuthUser?.schoolName || data.school?.name}
                 students={data.students}
                 parents={data.parents}
@@ -871,7 +899,9 @@ function AppInner() {
               <UserAccountsView
                 currentUserId={effectiveAuthUser?.userId || null}
                 hasBackendAdminSession={
-                  effectiveAuthUser?.role === 'admin' || effectiveAuthUser?.role === 'principal'
+                  effectiveAuthUser?.role === 'admin' ||
+                  effectiveAuthUser?.role === 'principal' ||
+                  effectiveAuthUser?.role === 'school_owner'
                 }
                 schoolId={effectiveAuthUser?.schoolId}
                 schoolName={effectiveAuthUser?.schoolName || data.school?.name}
@@ -976,6 +1006,7 @@ function AppInner() {
               drivers={data.drivers}
               trips={scopedTrips}
               students={data.students}
+              attendance={data.attendance}
               livePackets={socket.liveBuses}
               settings={data.settings}
               sendGpsUpdate={socket.sendGpsUpdate}

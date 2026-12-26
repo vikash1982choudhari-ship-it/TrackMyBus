@@ -13,12 +13,26 @@ import { QrScannerPanel } from './QrScannerPanel.tsx';
 import { LiveBusMap } from './LiveBusMap.tsx';
 import { SchoolBusMapMarker } from './map/SchoolBusMapMarker.tsx';
 import { formatRelativeTime, getGpsFreshness } from '../lib/geo.ts';
+import {
+  claimQrIdempotencyKey,
+  fetchEarlyLeaveRequests,
+} from '../lib/authClient.ts';
+import {
+  enqueueOfflineQr,
+  getOfflineQrQueue,
+  isIdempotencyKeySyncedLocally,
+  makeQrIdempotencyKey,
+  markIdempotencyKeySyncedLocally,
+  removeOfflineQr,
+  saveRouteSnapshot,
+} from '../lib/offlineDb.ts';
 import type { ScanValidationResult } from '../hooks/useSchoolData.ts';
 import type {
   AppSetting,
   AttendanceEvent,
   AttendanceStage,
   Bus,
+  EarlyLeaveRequest,
   LiveGpsPacket,
   OfflineAttendanceQueueItem,
   QrToken,
@@ -93,6 +107,8 @@ export function ConductorPortal({
   const [lastResult, setLastResult] = useState<ScanValidationResult | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [mapSelectedBusId, setMapSelectedBusId] = useState<string | null>(null);
+  const [earlyLeaves, setEarlyLeaves] = useState<EarlyLeaveRequest[]>([]);
+  const [cachedRouteSavedAt, setCachedRouteSavedAt] = useState<string | null>(null);
 
   useEffect(() => {
     setStage(mode === 'school_staff' ? 'school_arrival' : 'morning_boarding');
@@ -125,6 +141,72 @@ export function ConductorPortal({
     }
   }, [queue]);
 
+  // Hydrate offline QR queue from IndexedDB on mount
+  useEffect(() => {
+    void getOfflineQrQueue()
+      .then((idbRows) => {
+        if (idbRows.length === 0) return;
+        setQueue((prev) => {
+          const seen = new Set(prev.map((p) => p.idempotencyKey || p.id));
+          const merged = [...prev];
+          for (const row of idbRows) {
+            const k = row.idempotencyKey || row.id;
+            if (!seen.has(k)) {
+              seen.add(k);
+              merged.push(row);
+            }
+          }
+          return merged;
+        });
+      })
+      .catch(() => undefined);
+  }, []);
+
+  // Cache active route/stops/students for offline reliability
+  useEffect(() => {
+    if (!activeTrip || stops.length === 0) return;
+    const now = new Date().toISOString();
+    void saveRouteSnapshot({
+      key: `trip_${activeTrip.id}`,
+      tripId: activeTrip.id,
+      updatedAt: now,
+      routes,
+      stops,
+      students: students.map((s) => ({
+        id: s.id,
+        fullName: s.fullName,
+        grade: s.grade,
+        section: s.section,
+        busId: s.busId,
+        pickupStopId: s.pickupStopId,
+        dropStopId: s.dropStopId,
+      })),
+    })
+      .then(() => setCachedRouteSavedAt(now))
+      .catch(() => undefined);
+  }, [activeTrip, routes, stops, students]);
+
+  // Fetch today's approved/handed-over early leaves so conductor does not board early-released students
+  useEffect(() => {
+    let active = true;
+    void fetchEarlyLeaveRequests()
+      .then((list) => {
+        if (!active) return;
+        const today = new Date().toISOString().slice(0, 10);
+        setEarlyLeaves(
+          list.filter(
+            (r) =>
+              (r.status === 'approved' || r.status === 'handed_over') &&
+              (!r.leaveDate || r.leaveDate === today)
+          )
+        );
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [activeTrip?.id]);
+
   const busStudents = mode === 'school_staff' ? students : students.filter((s) => s.busId === activeTrip?.busId);
   const tokenByStudent = new Map(
     qrTokens.filter((t) => t.status === 'active').map((t) => [t.studentId, t])
@@ -133,23 +215,44 @@ export function ConductorPortal({
   const handleScan = async (tokenCode: string, source: 'qr_camera' | 'manual_token') => {
     if (!activeTrip || !bus) return;
     const stopId = selectedStopId || orderedStops[0]?.id || 'stop_campus';
+    const queuedAt = new Date().toISOString();
+    const idempotencyKey = makeQrIdempotencyKey({
+      tripId: activeTrip.id,
+      tokenCode,
+      stage,
+      stopId,
+      queuedAt,
+    });
 
     if (offlineMode || !navigator.onLine) {
+      if (await isIdempotencyKeySyncedLocally(idempotencyKey)) {
+        setLastResult({
+          ok: false,
+          status: 'warning_wrong_stop',
+          title: 'Duplicate Scan Blocked',
+          message: `Token ${tokenCode} is stage ke liye pehle hi sync ho chuka hai.`,
+        });
+        return;
+      }
       const item: OfflineAttendanceQueueItem = {
-        id: `off_${Date.now()}`,
+        id: `off_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        idempotencyKey,
         tokenCode,
         stage,
         stopId,
         tripId: activeTrip.id,
         busId: bus.id,
-        queuedAt: new Date().toISOString(),
+        queuedAt,
       };
-      setQueue((prev) => [...prev, item]);
+      void enqueueOfflineQr(item).catch(() => undefined);
+      setQueue((prev) =>
+        prev.some((q) => q.idempotencyKey === idempotencyKey) ? prev : [...prev, item]
+      );
       setLastResult({
         ok: true,
         status: 'confirmed',
-        title: 'Saved to Offline Sync Queue',
-        message: `No connection detected. Token ${tokenCode} queued locally and will sync when internet returns.`,
+        title: 'Saved to Offline Sync Queue (IndexedDB)',
+        message: `Internet offline hai. Token ${tokenCode} duplicate protection key ke saath save ho gaya hai aur reconnect par auto-sync hoga.`,
       });
       return;
     }
@@ -166,6 +269,7 @@ export function ConductorPortal({
     });
     setLastResult(res);
     if (res.ok) {
+      void markIdempotencyKeySyncedLocally(idempotencyKey).catch(() => undefined);
       broadcastEvent({
         type: 'attendance:event',
         busId: bus.id,
@@ -181,9 +285,31 @@ export function ConductorPortal({
     setSyncing(true);
     setOfflineMode(false);
     let synced = 0;
+    let skippedDuplicates = 0;
     const failed: OfflineAttendanceQueueItem[] = [];
     for (const item of queue) {
+      const idemKey =
+        item.idempotencyKey ||
+        makeQrIdempotencyKey({
+          tripId: item.tripId,
+          tokenCode: item.tokenCode,
+          stage: item.stage,
+          stopId: item.stopId,
+          queuedAt: item.queuedAt,
+        });
       try {
+        if (await isIdempotencyKeySyncedLocally(idemKey)) {
+          skippedDuplicates++;
+          void removeOfflineQr(item.id).catch(() => undefined);
+          continue;
+        }
+        const claim = await claimQrIdempotencyKey(idemKey);
+        if (claim.duplicate) {
+          skippedDuplicates++;
+          void markIdempotencyKeySyncedLocally(idemKey).catch(() => undefined);
+          void removeOfflineQr(item.id).catch(() => undefined);
+          continue;
+        }
         const res = await verifyAndRecordQrScan({
           tokenCode: item.tokenCode,
           stage: item.stage,
@@ -195,7 +321,13 @@ export function ConductorPortal({
           scannedByName: staffName,
           note: `Synced offline scan from ${new Date(item.queuedAt).toLocaleTimeString('en-IN')}`,
         });
-        if (res.ok) synced++;
+        if (res.ok) {
+          synced++;
+          void markIdempotencyKeySyncedLocally(idemKey).catch(() => undefined);
+          void removeOfflineQr(item.id).catch(() => undefined);
+        } else {
+          failed.push(item);
+        }
       } catch {
         failed.push(item);
       }
@@ -205,10 +337,24 @@ export function ConductorPortal({
     setLastResult({
       ok: failed.length === 0,
       status: failed.length === 0 ? 'confirmed' : 'warning_wrong_stop',
-      title: `Offline Sync Complete (${synced} recorded)`,
-      message: failed.length ? `${failed.length} scans remain queued.` : 'All queued scans verified and parents notified.',
+      title: `Offline Sync Complete (${synced} recorded${skippedDuplicates ? `, ${skippedDuplicates} duplicates skipped` : ''})`,
+      message: failed.length
+        ? `${failed.length} scans remain queued safely in IndexedDB.`
+        : 'All queued scans verified without duplicates and parents notified.',
     });
   };
+
+  // Auto-sync queued scans when internet reconnects
+  useEffect(() => {
+    const onOnline = () => {
+      if (queue.length > 0 && !syncing) {
+        void handleSyncOfflineQueue();
+      }
+    };
+    window.addEventListener('online', onOnline);
+    return () => window.removeEventListener('online', onOnline);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [queue.length, syncing]);
 
   const handleReportMissing = async (student: Student) => {
     if (!activeTrip || !bus) return;
@@ -455,24 +601,38 @@ export function ConductorPortal({
           <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
             <div>
               <h3 className="text-sm font-semibold text-slate-900">Student Roster ({busStudents.length})</h3>
-              <p className="text-xs text-slate-500 mt-0.5">Quick verify runs full 6-point QR token validation</p>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Quick verify runs full 6-point QR token validation
+                {cachedRouteSavedAt ? ` · Route cached offline (${new Date(cachedRouteSavedAt).toLocaleTimeString('en-IN')})` : ''}
+              </p>
             </div>
           </div>
 
-          <div className="divide-y divide-slate-100">
+            <div className="divide-y divide-slate-100">
             {busStudents.map((stu) => {
               const eventId = `${activeTrip.id}_${stu.id}_${stage}`;
               const ev = attendance.find((a) => a.id === eventId);
               const token = tokenByStudent.get(stu.id);
               const expectedStop = stopMap.get(stage === 'student_drop' ? stu.dropStopId : stu.pickupStopId);
+              const earlyLeave = earlyLeaves.find((el) => el.studentId === stu.id);
 
               return (
                 <div key={stu.id} className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 hover:bg-slate-50/60">
                   <div className="min-w-0">
-                    <div className="text-sm font-medium text-slate-900">{stu.fullName}</div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-medium text-slate-900">{stu.fullName}</span>
+                      {earlyLeave && (
+                        <span className="px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide rounded bg-amber-100 text-amber-900 border border-amber-300">
+                          {earlyLeave.status === 'handed_over'
+                            ? 'EARLY LEAVE — HANDED OVER (DO NOT BOARD)'
+                            : 'EARLY LEAVE APPROVED'}
+                        </span>
+                      )}
+                    </div>
                     <div className="text-xs text-slate-500 mt-0.5">
                       {stu.grade}-{stu.section} · {expectedStop?.name || 'Stop'} ·{' '}
                       <span className="font-mono">{token?.tokenCode || 'No active QR'}</span>
+                      {earlyLeave ? ` · Guardian: ${earlyLeave.guardianName} (${earlyLeave.pickupTime})` : ''}
                     </div>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">

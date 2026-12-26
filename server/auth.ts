@@ -10,6 +10,7 @@ import {
 
 export type AuthRole =
   | 'super_admin'
+  | 'school_owner'
   | 'principal'
   | 'admin'
   | 'teacher'
@@ -45,10 +46,23 @@ export const ROLE_PERMISSIONS: Record<AuthRole, string[]> = {
     'platform:manage',
     'schools:create',
     'schools:manage',
+    'owners:manage',
     'principals:create',
     'settings:platform',
     'audit:platform',
     'users:manage_all',
+  ],
+  school_owner: [
+    'school:manage',
+    'school:ownership',
+    'principals:manage',
+    'users:manage_school',
+    'fleet:manage',
+    'students:manage',
+    'attendance:manage',
+    'alerts:manage',
+    'maps:view_school',
+    'audit:school',
   ],
   principal: [
     'school:manage',
@@ -192,7 +206,8 @@ const STORE_PATH = path.resolve(DATA_DIR, 'auth-store.json');
 const DUMMY_SALT = crypto.randomBytes(16).toString('base64');
 let dummyHashPromise: Promise<Buffer> | null = null;
 
-const SCHOOL_ROLES = ['principal', 'admin', 'teacher', 'driver', 'conductor', 'school_staff', 'parent'] as const;
+const SCHOOL_ROLES = ['school_owner', 'principal', 'admin', 'teacher', 'driver', 'conductor', 'school_staff', 'parent'] as const;
+const SCHOOL_OWNER_CREATABLE_ROLES = ['principal', 'admin', 'teacher', 'driver', 'conductor', 'school_staff', 'parent'] as const;
 const SCHOOL_ADMIN_CREATABLE_ROLES = ['admin', 'teacher', 'driver', 'conductor', 'school_staff', 'parent'] as const;
 const ALL_ROLES = ['super_admin', ...SCHOOL_ROLES] as const;
 
@@ -309,6 +324,15 @@ function persistStore(): void {
   } catch (err) {
     console.error('Failed to persist auth store:', err instanceof Error ? err.message : 'unknown');
   }
+}
+
+export function reloadAuthStoreFromDisk(): { accounts: number; retiredUserIds: number; auditLogs: number } {
+  store = ensureStoreLoaded();
+  return {
+    accounts: Object.keys(store.accounts).length,
+    retiredUserIds: Object.keys(store.retiredUserIds).length,
+    auditLogs: store.auditLogs.length,
+  };
 }
 
 export function appendAuditLog(entry: Omit<PlatformAuditLog, 'id' | 'createdAt'>): PlatformAuditLog {
@@ -902,10 +926,11 @@ export function requireSchoolAdmin(req: Request, res: Response, next: NextFuncti
     if (
       !authUser ||
       (authUser.role !== 'super_admin' &&
+        authUser.role !== 'school_owner' &&
         authUser.role !== 'principal' &&
         authUser.role !== 'admin')
     ) {
-      res.status(403).json({ error: 'School Principal or Administrator access required.' });
+      res.status(403).json({ error: 'School Owner, Principal, or Administrator access required.' });
       return;
     }
     next();
@@ -1375,7 +1400,10 @@ export function createAuthRouter(): Router {
       return;
     }
 
-    // Strict tenant isolation: non-super-admins CANNOT choose another schoolId or create Principals
+    // Strict tenant isolation & hierarchy:
+    //   super_admin -> can create school_owner, principal, and all school roles for any school
+    //   school_owner -> can create principal and all school roles strictly inside own school
+    //   principal / admin -> can create admin, teacher, driver, conductor, school_staff, parent inside own school
     let targetSchoolId: string;
     if (caller.role === 'super_admin') {
       targetSchoolId = parsed.data.schoolId || 'school_primary';
@@ -1393,12 +1421,16 @@ export function createAuthRouter(): Router {
         res.status(403).json({ error: 'You may only create accounts for your own school.' });
         return;
       }
-      if (
-        !SCHOOL_ADMIN_CREATABLE_ROLES.includes(
-          parsed.data.role as (typeof SCHOOL_ADMIN_CREATABLE_ROLES)[number]
-        )
-      ) {
-        res.status(403).json({ error: 'Only Super Admin can assign the Principal role.' });
+      if (parsed.data.role === 'school_owner') {
+        res.status(403).json({ error: 'Only Super Admin can assign the School Owner role.' });
+        return;
+      }
+      const allowedList =
+        caller.role === 'school_owner'
+          ? (SCHOOL_OWNER_CREATABLE_ROLES as readonly string[])
+          : (SCHOOL_ADMIN_CREATABLE_ROLES as readonly string[]);
+      if (!allowedList.includes(parsed.data.role)) {
+        res.status(403).json({ error: 'Only Super Admin or School Owner can assign the Principal role.' });
         return;
       }
       targetSchoolId = caller.schoolId;
@@ -1461,13 +1493,25 @@ export function createAuthRouter(): Router {
       return;
     }
 
-    if (caller.role !== 'super_admin' && parsed.data.role && (parsed.data.role === 'super_admin' || parsed.data.role === 'principal')) {
-      res.status(403).json({ error: 'Only Super Admin can assign Principal or Super Admin roles.' });
-      return;
+    if (caller.role !== 'super_admin' && parsed.data.role) {
+      if (parsed.data.role === 'super_admin' || parsed.data.role === 'school_owner') {
+        res.status(403).json({ error: 'Only Super Admin can assign School Owner or Super Admin roles.' });
+        return;
+      }
+      if (caller.role !== 'school_owner' && parsed.data.role === 'principal') {
+        res.status(403).json({ error: 'Only Super Admin or School Owner can assign the Principal role.' });
+        return;
+      }
     }
-    if (caller.role !== 'super_admin' && (account.role === 'super_admin' || account.role === 'principal')) {
-      res.status(403).json({ error: 'Only Super Admin can modify a Principal or Super Admin account.' });
-      return;
+    if (caller.role !== 'super_admin') {
+      if (account.role === 'super_admin' || account.role === 'school_owner') {
+        res.status(403).json({ error: 'Only Super Admin can modify a School Owner or Super Admin account.' });
+        return;
+      }
+      if (caller.role !== 'school_owner' && account.role === 'principal') {
+        res.status(403).json({ error: 'Only Super Admin or School Owner can modify a Principal account.' });
+        return;
+      }
     }
 
     if (parsed.data.status === 'suspended' && targetId === caller.userId) {
@@ -1611,9 +1655,15 @@ export function createAuthRouter(): Router {
       res.status(403).json({ error: 'Cross-school access denied.' });
       return;
     }
-    if (caller.role !== 'super_admin' && (account.role === 'super_admin' || account.role === 'principal')) {
-      res.status(403).json({ error: 'Only Super Admin can delete a Principal or Super Admin account.' });
-      return;
+    if (caller.role !== 'super_admin') {
+      if (account.role === 'super_admin' || account.role === 'school_owner') {
+        res.status(403).json({ error: 'Only Super Admin can delete a School Owner or Super Admin account.' });
+        return;
+      }
+      if (caller.role !== 'school_owner' && account.role === 'principal') {
+        res.status(403).json({ error: 'Only Super Admin or School Owner can delete a Principal account.' });
+        return;
+      }
     }
     if (targetId === caller.userId) {
       res.status(400).json({ error: 'You cannot delete your own active account.' });
@@ -1631,6 +1681,7 @@ export function createAuthRouter(): Router {
 
     const nowIso = new Date().toISOString();
     const isParentAccount = account.role === 'parent';
+    const isPrincipalAccount = account.role === 'principal';
 
     // Immediately terminate all active HTTP sessions, tokens, SSE streams, and WebSockets
     revokeUserSessions(account.userId);
@@ -1658,7 +1709,9 @@ export function createAuthRouter(): Router {
       action: 'user_deleted',
       entityType: 'user',
       entityId: account.displayUserId,
-      summary: isParentAccount
+      summary: isPrincipalAccount
+        ? `Permanently deleted Principal account "${account.displayUserId}". All school records (students, buses, routes, staff, attendance) remain permanently intact under School Owner control.`
+        : isParentAccount
         ? `Permanently deleted parent account "${account.displayUserId}". User ID retired permanently and all sessions revoked. Linked student records were preserved and may be re-linked to a new parent account.`
         : `Permanently deleted ${account.role} account "${account.displayUserId}". User ID retired permanently and all sessions revoked.`,
     });
@@ -1666,6 +1719,7 @@ export function createAuthRouter(): Router {
       ok: true,
       retiredUserId: account.displayUserId,
       preservedChildRecords: isParentAccount,
+      schoolRecordsPreserved: true,
     });
   });
 

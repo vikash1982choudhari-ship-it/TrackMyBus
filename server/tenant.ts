@@ -229,6 +229,15 @@ function persistTenantStore(): void {
   }
 }
 
+export function reloadPlatformStoreFromDisk(): { schools: number; subscriptions: number; registrationRequests: number } {
+  tenantStore = loadTenantStore();
+  return {
+    schools: Object.keys(tenantStore.schools).length,
+    subscriptions: Object.keys(tenantStore.subscriptions).length,
+    registrationRequests: Object.keys(tenantStore.registrationRequests).length,
+  };
+}
+
 // Register school status/branding lookup in auth module
 registerSchoolLookup((schoolId) => {
   const s = tenantStore.schools[schoolId];

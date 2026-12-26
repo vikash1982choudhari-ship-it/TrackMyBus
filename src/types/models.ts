@@ -2,6 +2,7 @@ import type { Timestamp } from 'firebase/firestore';
 
 export type UserRole =
   | 'super_admin'
+  | 'school_owner'
   | 'principal'
   | 'admin'
   | 'teacher'
@@ -430,6 +431,7 @@ export interface LiveGpsPacket {
 
 export interface OfflineAttendanceQueueItem {
   id: string;
+  idempotencyKey?: string;
   tokenCode: string;
   stage: AttendanceStage;
   stopId: string;
@@ -438,3 +440,75 @@ export interface OfflineAttendanceQueueItem {
   queuedAt: string;
   note?: string;
 }
+
+export type EarlyLeaveStatus = 'pending' | 'approved' | 'handed_over' | 'rejected';
+
+export interface EarlyLeaveRequest {
+  id: string;
+  schoolId: string;
+  studentId: string;
+  studentName: string;
+  grade?: string;
+  section?: string;
+  busId?: string;
+  parentUserId?: string;
+  guardianName: string;
+  guardianRelation: string;
+  guardianPhone: string;
+  idVerified: boolean;
+  idVerificationNote?: string;
+  pickupTime: string;
+  reason: string;
+  leaveDate: string;
+  status: EarlyLeaveStatus;
+  requestedByUserId: string;
+  requestedByRole: string;
+  requestedByName: string;
+  reviewedByUserId?: string;
+  reviewedByRole?: string;
+  reviewedByName?: string;
+  reviewNote?: string;
+  busRosterUpdated?: boolean;
+  parentNotified?: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type StopChangeStatus = 'pending' | 'approved' | 'rejected';
+
+export interface StopChangeRequest {
+  id: string;
+  schoolId: string;
+  studentId: string;
+  studentName: string;
+  parentUserId: string;
+  parentName: string;
+  currentPickupStopId: string;
+  currentDropStopId: string;
+  requestedPickupStopId: string;
+  requestedPickupStopName: string;
+  requestedDropStopId: string;
+  requestedDropStopName: string;
+  reason: string;
+  status: StopChangeStatus;
+  reviewedByUserId?: string;
+  reviewedByRole?: string;
+  reviewedByName?: string;
+  reviewNote?: string;
+  effectiveAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PushDispatchSummary {
+  id: string;
+  schoolId: string;
+  category: 'boarding' | 'drop' | 'approaching' | 'delay' | 'sos' | 'early_leave' | 'stop_change';
+  title: string;
+  body: string;
+  targetUserIds: string[];
+  deviceCount: number;
+  deliveryStatus: 'sent' | 'partial' | 'credentials_missing' | 'no_devices' | 'failed';
+  createdAt: string;
+}
+

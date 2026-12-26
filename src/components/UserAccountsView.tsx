@@ -50,6 +50,7 @@ function generateStrongTempPassword(): string {
 
 const ROLE_LABELS: Record<AppAuthRole, string> = {
   super_admin: 'Platform Owner',
+  school_owner: 'School Owner',
   principal: 'Principal',
   admin: 'School Admin',
   teacher: 'Teacher',
@@ -439,6 +440,9 @@ export function UserAccountsView({
                 <option value="school_staff">School Staff</option>
                 <option value="parent">Parent</option>
                 <option value="admin">School Admin</option>
+                {users.some(
+                  (u) => u.userId.toLowerCase() === currentUserId?.toLowerCase() && (u.role === 'school_owner' || u.role === 'super_admin')
+                ) && <option value="principal">Principal</option>}
               </select>
             </div>
 
@@ -615,6 +619,9 @@ export function UserAccountsView({
               <option value="parent">Parent</option>
               <option value="admin">School Admin</option>
               <option value="school_staff">Authorized School Staff</option>
+              {users.some(
+                (u) => u.userId.toLowerCase() === currentUserId?.toLowerCase() && (u.role === 'school_owner' || u.role === 'super_admin')
+              ) && <option value="principal">Principal</option>}
             </select>
           </div>
 
@@ -802,7 +809,13 @@ export function UserAccountsView({
               <tbody className="divide-y divide-slate-100">
                 {users.map((acc) => {
                   const isSelf = currentUserId?.toLowerCase() === acc.userId.toLowerCase();
-                  const isProtectedRole = acc.role === 'principal' || acc.role === 'super_admin';
+                  const callerIsOwner = users.some(
+                    (u) => u.userId.toLowerCase() === currentUserId?.toLowerCase() && (u.role === 'school_owner' || u.role === 'super_admin')
+                  );
+                  const isProtectedRole =
+                    acc.role === 'super_admin' ||
+                    acc.role === 'school_owner' ||
+                    (!callerIsOwner && acc.role === 'principal');
                   return (
                     <tr key={acc.userId} className="hover:bg-slate-50/60">
                       <td className="py-3 px-4 font-mono font-semibold text-slate-900 whitespace-nowrap">

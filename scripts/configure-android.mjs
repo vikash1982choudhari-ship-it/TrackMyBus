@@ -34,6 +34,8 @@ if (fs.existsSync(MANIFEST_PATH)) {
     '<uses-permission android:name="android.permission.CAMERA" />',
     '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />',
     '<uses-permission android:name="android.permission.WAKE_LOCK" />',
+    '<uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />',
+    '<uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />',
     '<uses-feature android:name="android.hardware.location.gps" android:required="false" />',
     '<uses-feature android:name="android.hardware.camera" android:required="false" />',
     '<uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />',
@@ -45,10 +47,165 @@ if (fs.existsSync(MANIFEST_PATH)) {
   });
 
   if (missing.length > 0) {
-    const block = `\n    <!-- TrackMyBus Permissions (GPS Live Tracking & QR Scanner) -->\n    ${missing.join('\n    ')}\n`;
+    const block = `\n    <!-- TrackMyBus Permissions (GPS Live Tracking, Boot Recovery & QR Scanner) -->\n    ${missing.join('\n    ')}\n`;
     manifest = manifest.replace(/<\/manifest>\s*$/, `${block}</manifest>\n`);
     fs.writeFileSync(MANIFEST_PATH, manifest, 'utf8');
     console.log(`Added ${missing.length} Android permission/feature entries.`);
+  }
+
+  // Register Foreground Location Service & Boot Receiver inside <application> (idempotent)
+  let appUpdated = false;
+  if (!manifest.includes('android:name=".TrackMyBusLocationService"')) {
+    const serviceBlock = `\n        <!-- TrackMyBus Native Foreground GPS Location Service -->
+        <service
+            android:name=".TrackMyBusLocationService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="location"
+            android:stopWithTask="false" />\n`;
+    manifest = manifest.replace(/<\/application>/, `${serviceBlock}    </application>`);
+    appUpdated = true;
+  }
+  if (!manifest.includes('android:name=".TrackMyBusBootReceiver"')) {
+    const receiverBlock = `\n        <!-- TrackMyBus Boot Recovery Receiver for Active Trips -->
+        <receiver
+            android:name=".TrackMyBusBootReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+            </intent-filter>
+        </receiver>\n`;
+    manifest = manifest.replace(/<\/application>/, `${receiverBlock}    </application>`);
+    appUpdated = true;
+  }
+  if (appUpdated) {
+    fs.writeFileSync(MANIFEST_PATH, manifest, 'utf8');
+    console.log('Registered TrackMyBusLocationService & TrackMyBusBootReceiver in AndroidManifest.xml.');
+  }
+}
+
+// 1b. Copy TrackMyBus native Kotlin files (Foreground Location Service + Boot Receiver + Capacitor Plugin)
+const nativeSrcDir = path.join(ROOT, 'scripts', 'android-native');
+const nativeDestDir = path.join(
+  ANDROID_DIR,
+  'app',
+  'src',
+  'main',
+  'java',
+  ...VERSION_META.androidPackageId.split('.')
+);
+if (fs.existsSync(nativeSrcDir)) {
+  fs.mkdirSync(nativeDestDir, { recursive: true });
+  const ktFiles = fs.readdirSync(nativeSrcDir).filter((f) => f.endsWith('.kt'));
+  for (const file of ktFiles) {
+    fs.copyFileSync(path.join(nativeSrcDir, file), path.join(nativeDestDir, file));
+  }
+  console.log(`Synced ${ktFiles.length} native Kotlin source files into ${nativeDestDir}.`);
+}
+
+// 1c. Register TrackMyBusLocationPlugin inside Capacitor MainActivity (Java or Kotlin, idempotent)
+const mainJavaPath = path.join(nativeDestDir, 'MainActivity.java');
+const mainKtPath = path.join(nativeDestDir, 'MainActivity.kt');
+if (fs.existsSync(mainJavaPath)) {
+  let mainJava = fs.readFileSync(mainJavaPath, 'utf8');
+  if (!mainJava.includes('TrackMyBusLocationPlugin')) {
+    if (!mainJava.includes('import android.os.Bundle;')) {
+      mainJava = mainJava.replace(
+        /(package\s+[^;]+;)/,
+        `$1\n\nimport android.os.Bundle;`
+      );
+    }
+    if (/public\s+void\s+onCreate\s*\(\s*Bundle\s+\w+\s*\)\s*\{/.test(mainJava)) {
+      mainJava = mainJava.replace(
+        /(public\s+void\s+onCreate\s*\(\s*Bundle\s+\w+\s*\)\s*\{)/,
+        `$1\n        registerPlugin(TrackMyBusLocationPlugin.class);`
+      );
+    } else {
+      mainJava = mainJava.replace(
+        /(public\s+class\s+MainActivity\s+extends\s+BridgeActivity\s*\{)/,
+        `$1\n    @Override\n    public void onCreate(Bundle savedInstanceState) {\n        registerPlugin(TrackMyBusLocationPlugin.class);\n        super.onCreate(savedInstanceState);\n    }\n`
+      );
+    }
+    fs.writeFileSync(mainJavaPath, mainJava, 'utf8');
+    console.log('Registered TrackMyBusLocationPlugin in MainActivity.java.');
+  }
+} else if (fs.existsSync(mainKtPath)) {
+  let mainKt = fs.readFileSync(mainKtPath, 'utf8');
+  if (!mainKt.includes('TrackMyBusLocationPlugin')) {
+    if (!mainKt.includes('import android.os.Bundle')) {
+      mainKt = mainKt.replace(/(package\s+[^\n]+)/, `$1\n\nimport android.os.Bundle`);
+    }
+    if (/override\s+fun\s+onCreate\s*\(/.test(mainKt)) {
+      mainKt = mainKt.replace(
+        /(override\s+fun\s+onCreate\s*\([^)]*\)\s*\{)/,
+        `$1\n        registerPlugin(TrackMyBusLocationPlugin::class.java)`
+      );
+    } else {
+      mainKt = mainKt.replace(
+        /(class\s+MainActivity\s*:\s*BridgeActivity\(\)\s*\{?)/,
+        (m) => m.endsWith('{')
+          ? `${m}\n    override fun onCreate(savedInstanceState: Bundle?) {\n        registerPlugin(TrackMyBusLocationPlugin::class.java)\n        super.onCreate(savedInstanceState)\n    }\n`
+          : `class MainActivity : BridgeActivity() {\n    override fun onCreate(savedInstanceState: Bundle?) {\n        registerPlugin(TrackMyBusLocationPlugin::class.java)\n        super.onCreate(savedInstanceState)\n    }\n}`
+      );
+    }
+    fs.writeFileSync(mainKtPath, mainKt, 'utf8');
+    console.log('Registered TrackMyBusLocationPlugin in MainActivity.kt.');
+  }
+}
+
+// 1d. Enable Kotlin plugin in android/app/build.gradle if absent (required to compile .kt files)
+if (fs.existsSync(GRADLE_PATH)) {
+  let appGradle = fs.readFileSync(GRADLE_PATH, 'utf8');
+  let changed = false;
+  if (!appGradle.includes('kotlin-android') && !appGradle.includes('org.jetbrains.kotlin.android')) {
+    appGradle = appGradle.replace(
+      /(apply plugin:\s*'com\.android\.application')/,
+      `$1\napply plugin: 'kotlin-android'`
+    );
+    changed = true;
+  }
+  // Conditionally wire Firebase Messaging / google-services ONLY when google-services.json exists
+  const gsPath = path.join(ANDROID_DIR, 'app', 'google-services.json');
+  const hasGoogleServices = fs.existsSync(gsPath);
+  if (hasGoogleServices && !appGradle.includes('TRACKMYBUS_FCM_ENABLED')) {
+    appGradle += `\n// TRACKMYBUS_FCM_ENABLED (only applied when google-services.json is present)\napply plugin: 'com.google.gms.google-services'\ndependencies {\n    implementation platform('com.google.firebase:firebase-bom:33.10.0')\n    implementation 'com.google.firebase:firebase-messaging'\n}\n`;
+    changed = true;
+    console.log('Detected google-services.json — applied com.google.gms.google-services plugin & Firebase Messaging dependency.');
+  } else if (!hasGoogleServices) {
+    console.log('No android/app/google-services.json found — skipping FCM native plugin wiring (APK builds cleanly without fake push).');
+  }
+  if (changed) {
+    fs.writeFileSync(GRADLE_PATH, appGradle, 'utf8');
+  }
+}
+
+// Ensure kotlin-gradle-plugin (and conditionally google-services plugin) exist in root android/build.gradle
+const ROOT_GRADLE_PATH = path.join(ANDROID_DIR, 'build.gradle');
+if (fs.existsSync(ROOT_GRADLE_PATH)) {
+  let rootGradle = fs.readFileSync(ROOT_GRADLE_PATH, 'utf8');
+  let rootChanged = false;
+  if (!rootGradle.includes('kotlin-gradle-plugin')) {
+    rootGradle = rootGradle.replace(
+      /(classpath\s+'com\.android\.tools\.build:gradle:[^']+')/,
+      `$1\n        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:1.9.24"`
+    );
+    rootChanged = true;
+    console.log('Added kotlin-gradle-plugin classpath to android/build.gradle.');
+  }
+  const gsPathRoot = path.join(ANDROID_DIR, 'app', 'google-services.json');
+  if (fs.existsSync(gsPathRoot) && !rootGradle.includes('com.google.gms:google-services')) {
+    rootGradle = rootGradle.replace(
+      /(classpath\s+'com\.android\.tools\.build:gradle:[^']+')/,
+      `$1\n        classpath "com.google.gms:google-services:4.4.2"`
+    );
+    rootChanged = true;
+    console.log('Added com.google.gms:google-services classpath to android/build.gradle.');
+  }
+  if (rootChanged) {
+    fs.writeFileSync(ROOT_GRADLE_PATH, rootGradle, 'utf8');
   }
 }
 
