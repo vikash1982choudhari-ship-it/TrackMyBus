@@ -695,8 +695,8 @@ service cloud.firestore {
     }
 
     match /admins/{uid} {
-      allow get: if isValidId(uid) && isVerified() && (uid == request.auth.uid || isAdmin());
-      allow list: if isAdmin();
+      allow get: if isValidId(uid) && isVerified() && (uid == request.auth.uid || isSuperAdmin() || (isAdmin() && belongsToMySchool(existing().schoolId)));
+      allow list: if isVerified() && (isSuperAdmin() || (isAdmin() && resource.data.schoolId == getUserSchoolId()));
       allow create: if isValidId(uid) && isValidAdmin(incoming()) && incoming().createdAt == request.time && isSuperAdmin();
       allow update, delete: if false;
     }
@@ -890,7 +890,7 @@ service cloud.firestore {
     match /settings/{settingId} {
       allow get: if isValidId(settingId) && isVerified();
       allow list: if isVerified();
-      allow create, update: if isValidId(settingId) && isValidAppSetting(incoming()) && incoming().updatedAt == request.time && isAdmin();
+      allow create, update: if isValidId(settingId) && isValidAppSetting(incoming()) && incoming().updatedAt == request.time && isSuperAdmin();
       allow delete: if false;
     }
 

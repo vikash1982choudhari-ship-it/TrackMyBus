@@ -769,3 +769,36 @@ export async function claimQrIdempotencyKey(idempotencyKey: string): Promise<{ d
   }
 }
 
+// ---------------- TEMPORARY CONDUCTOR DELEGATION ----------------
+
+export async function fetchConductorDelegations(): Promise<
+  import('../types/models.ts').ConductorDelegation[]
+> {
+  const data = await apiRequest<{
+    delegations: import('../types/models.ts').ConductorDelegation[];
+  }>('/api/school/conductor-delegations');
+  return data.delegations || [];
+}
+
+export async function grantConductorDelegation(input: {
+  driverUserId: string;
+  driverName: string;
+  busId: string;
+  tripId?: string;
+  reason: string;
+  durationHours?: number;
+}): Promise<import('../types/models.ts').ConductorDelegation> {
+  const data = await apiRequest<{
+    delegation: import('../types/models.ts').ConductorDelegation;
+  }>('/api/school/conductor-delegations', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+  return data.delegation;
+}
+
+export async function revokeConductorDelegation(id: string): Promise<void> {
+  await apiRequest(`/api/school/conductor-delegations/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}

@@ -4,6 +4,7 @@ export interface StopVoiceAnnouncementOptions {
   tripId: string;
   stopId: string;
   stopName: string;
+  stopNumber?: number;
   milestone: VoiceStopMilestone;
   enabled: boolean;
 }
@@ -35,15 +36,23 @@ export function saveVoicePreference(enabled: boolean): void {
   }
 }
 
-export function buildHindiStopAnnouncement(stopName: string, milestone: VoiceStopMilestone): string {
+export function buildHindiStopAnnouncement(
+  stopName: string,
+  milestone: VoiceStopMilestone,
+  stopNumber?: number
+): string {
   const cleanName = stopName.trim() || 'अगला';
+  const numPrefix =
+    typeof stopNumber === 'number' && Number.isInteger(stopNumber) && stopNumber > 0
+      ? `स्टॉप नंबर ${stopNumber}, `
+      : '';
   if (milestone === '1km') {
-    return `ड्राइवर साहब, आगे ${cleanName} बस स्टॉप 1 किलोमीटर दूर है।`;
+    return `ड्राइवर साहब, आगे ${numPrefix}${cleanName} बस स्टॉप 1 किलोमीटर दूर है।`;
   }
   if (milestone === '500m') {
-    return `${cleanName} बस स्टॉप 500 मीटर आगे है।`;
+    return `${numPrefix}${cleanName} बस स्टॉप 500 मीटर आगे है।`;
   }
-  return `आपका बस स्टॉप ${cleanName} आ गया है।`;
+  return `आपका ${numPrefix}${cleanName} बस स्टॉप आ गया है।`;
 }
 
 function pickHindiVoice(): SpeechSynthesisVoice | null {
@@ -89,7 +98,7 @@ export class HindiVoiceAnnouncer {
     const key = `${opts.tripId}:${opts.stopId}:${opts.milestone}`;
     if (this.announced.has(key)) return false;
     this.announced.add(key);
-    const phrase = buildHindiStopAnnouncement(opts.stopName, opts.milestone);
+    const phrase = buildHindiStopAnnouncement(opts.stopName, opts.milestone, opts.stopNumber);
     return this.speakText(phrase);
   }
 

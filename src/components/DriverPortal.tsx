@@ -19,6 +19,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import { db } from '../lib/firebase.ts';
+import { fetchConductorDelegations } from '../lib/authClient.ts';
 import {
   distanceMeters,
   estimateEtaMinutes,
@@ -55,6 +56,7 @@ import type {
   AppSetting,
   AttendanceEvent,
   Bus,
+  ConductorDelegation,
   Driver,
   DriverGpsState,
   GpsSourceType,
@@ -199,6 +201,7 @@ export function DriverPortal({
     ignoringBatteryOptimizations: false,
     queuedCount: 0,
   });
+  const [activeDelegation, setActiveDelegation] = useState<ConductorDelegation | null>(null);
   const [, setClockTick] = useState(0);
 
   const locationProviderRef = useRef<BrowserGeolocationProvider | null>(null);
@@ -235,6 +238,12 @@ export function DriverPortal({
   useEffect(() => {
     void locationProviderRef.current?.checkPermission().then(setPermissionState);
     void getNativeLocationServiceStatus().then(setNativeStatus);
+    void fetchConductorDelegations()
+      .then((rows) => {
+        const active = rows.find((r) => r.status === 'active') || null;
+        setActiveDelegation(active);
+      })
+      .catch(() => setActiveDelegation(null));
   }, []);
 
   const activeTrip = trips.find((t) => t.id === selectedTripId) || trips[0];
@@ -529,6 +538,7 @@ export function DriverPortal({
               tripId: currentTripForGeo.id,
               stopId: st.id,
               stopName: st.name,
+              stopNumber: i + 1,
               milestone,
               enabled: voiceEnabledRef.current,
             });
@@ -1221,8 +1231,19 @@ export function DriverPortal({
               )}
             </div>
             <p className="mt-3 text-xs text-slate-500">
-              Safety rule: Driver app intentionally omits QR scanning to keep full attention on the road.
+              Safety rule: Driver app intentionally omits active driving QR scanning to keep full attention on the road.
             </p>
+            {activeDelegation && (
+              <div className="mt-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950">
+                <div className="font-semibold">
+                  अस्थायी Conductor QR अनुमति सक्रिय (मान्य: {new Date(activeDelegation.validUntil).toLocaleString('en-IN')})
+                </div>
+                <div className="mt-0.5 text-amber-800">
+                  कारण: {activeDelegation.reason} · अनुमति: {activeDelegation.grantedByName} ({activeDelegation.grantedByRole})।
+                  कृपया QR केवल बस सुरक्षित रूप से रुकने पर ही स्कैन करें।
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Emergency SOS & Delay Report */}

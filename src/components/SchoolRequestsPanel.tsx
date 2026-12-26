@@ -1,15 +1,19 @@
 import { useCallback, useEffect, useState } from 'react';
 import { CheckCircle2, Clock, MapPin, ShieldCheck, UserCheck, XCircle } from 'lucide-react';
 import {
+  fetchConductorDelegations,
   fetchEarlyLeaveRequests,
   fetchStopChangeRequests,
+  grantConductorDelegation,
+  revokeConductorDelegation,
   reviewEarlyLeaveRequest,
   reviewStopChangeRequest,
 } from '../lib/authClient.ts';
-import type { EarlyLeaveRequest, StopChangeRequest, Student } from '../types/models.ts';
+import type { Bus, ConductorDelegation, EarlyLeaveRequest, StopChangeRequest, Student } from '../types/models.ts';
 
 interface SchoolRequestsPanelProps {
   students: Student[];
+  buses?: Bus[];
   onApproveStopChange?: (params: {
     studentId: string;
     newPickupStopId: string;
@@ -20,22 +24,33 @@ interface SchoolRequestsPanelProps {
 
 export function SchoolRequestsPanel({
   students,
+  buses = [],
   onApproveStopChange,
 }: SchoolRequestsPanelProps) {
   const [earlyLeaves, setEarlyLeaves] = useState<EarlyLeaveRequest[]>([]);
   const [stopRequests, setStopRequests] = useState<StopChangeRequest[]>([]);
+  const [delegations, setDelegations] = useState<ConductorDelegation[]>([]);
+  const [delForm, setDelForm] = useState({
+    driverUserId: '',
+    driverName: '',
+    busId: '',
+    durationHours: '8',
+    reason: '',
+  });
   const [busyId, setBusyId] = useState<string | null>(null);
   const [message, setMessage] = useState<string>('');
   const [error, setError] = useState<string>('');
 
   const loadAll = useCallback(async () => {
     try {
-      const [el, sc] = await Promise.all([
+      const [el, sc, dl] = await Promise.all([
         fetchEarlyLeaveRequests().catch(() => []),
         fetchStopChangeRequests().catch(() => []),
+        fetchConductorDelegations().catch(() => []),
       ]);
       setEarlyLeaves(el);
       setStopRequests(sc);
+      setDelegations(dl);
     } catch {
       // keep silent if backend session not active
     }
@@ -44,6 +59,47 @@ export function SchoolRequestsPanel({
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  const handleGrantDelegation = async () => {
+    if (!delForm.driverUserId.trim() || !delForm.busId.trim() || delForm.reason.trim().length < 3) {
+      setError('कृपया Driver User ID, Bus, और कम से कम 3 अक्षरों का कारण दर्ज करें।');
+      return;
+    }
+    setBusyId('grant_delegation');
+    setError('');
+    setMessage('');
+    try {
+      await grantConductorDelegation({
+        driverUserId: delForm.driverUserId.trim(),
+        driverName: delForm.driverName.trim() || delForm.driverUserId.trim(),
+        busId: delForm.busId.trim(),
+        reason: delForm.reason.trim(),
+        durationHours: Math.min(24, Math.max(1, Number(delForm.durationHours) || 8)),
+      });
+      setDelForm({ driverUserId: '', driverName: '', busId: '', durationHours: '8', reason: '' });
+      setMessage('अस्थायी Conductor QR अनुमति प्रदान कर दी गई और Audit Log में दर्ज हो गई।');
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to grant delegation.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleRevokeDelegation = async (id: string) => {
+    setBusyId(id);
+    setError('');
+    setMessage('');
+    try {
+      await revokeConductorDelegation(id);
+      setMessage('अस्थायी Conductor अनुमति रद्द कर दी गई और Audit Log में दर्ज हो गई।');
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to revoke delegation.');
+    } finally {
+      setBusyId(null);
+    }
+  };
 
   const handleReviewEarlyLeave = async (
     req: EarlyLeaveRequest,
@@ -260,6 +316,93 @@ export function SchoolRequestsPanel({
           ))}
           {stopRequests.length === 0 && (
             <p className="py-4 text-slate-500">No permanent bus stop change requests yet.</p>
+          )}
+        </div>
+      </div>
+
+      {/* Principal-only Temporary Conductor Delegation for Driver */}
+      <div className="lg:col-span-2 bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+        <div>
+          <h3 className="text-sm font-semibold text-slate-900">
+            Temporary Conductor QR Delegation (Principal / Owner Only)
+          </h3>
+          <p className="text-xs text-slate-500 mt-0.5">
+            कंडक्टर अनुपस्थित होने पर केवल अधिकृत Principal/School Owner सीमित समय (अधिकतम 24 घंटे) के लिए Driver को QR अनुमति दे सकता है। हर अनुमति व रद्दीकरण Audit Log में दर्ज होता है।
+          </p>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-5 gap-2.5 text-xs">
+          <input
+            type="text"
+            placeholder="Driver User ID"
+            value={delForm.driverUserId}
+            onChange={(e) => setDelForm((f) => ({ ...f, driverUserId: e.target.value }))}
+            className="px-3 py-2 border border-slate-200 rounded-lg"
+          />
+          <select
+            value={delForm.busId}
+            onChange={(e) => setDelForm((f) => ({ ...f, busId: e.target.value }))}
+            className="px-3 py-2 border border-slate-200 rounded-lg bg-white"
+          >
+            <option value="">Select Bus</option>
+            {buses.map((b) => (
+              <option key={b.id} value={b.id}>
+                {b.busNumber} ({b.registrationNo})
+              </option>
+            ))}
+          </select>
+          <select
+            value={delForm.durationHours}
+            onChange={(e) => setDelForm((f) => ({ ...f, durationHours: e.target.value }))}
+            className="px-3 py-2 border border-slate-200 rounded-lg bg-white"
+          >
+            <option value="4">4 घंटे</option>
+            <option value="8">8 घंटे</option>
+            <option value="12">12 घंटे</option>
+            <option value="24">24 घंटे</option>
+          </select>
+          <input
+            type="text"
+            placeholder="Reason (e.g. Conductor on leave)"
+            value={delForm.reason}
+            onChange={(e) => setDelForm((f) => ({ ...f, reason: e.target.value }))}
+            className="px-3 py-2 border border-slate-200 rounded-lg"
+          />
+          <button
+            type="button"
+            disabled={busyId === 'grant_delegation'}
+            onClick={() => void handleGrantDelegation()}
+            className="px-3 py-2 bg-[#1E3A8A] text-white font-semibold rounded-lg hover:bg-blue-900 disabled:opacity-40 cursor-pointer"
+          >
+            Grant Permission
+          </button>
+        </div>
+        <div className="divide-y divide-slate-100 text-xs max-h-48 overflow-y-auto">
+          {delegations.map((d) => (
+            <div key={d.id} className="py-2.5 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <strong className="text-slate-900">{d.driverName}</strong> ({d.driverUserId}) · Bus {d.busId} ·{' '}
+                <span className="text-slate-500">Valid until {new Date(d.validUntil).toLocaleString('en-IN')}</span>
+                <div className="text-slate-500">Reason: {d.reason} · By: {d.grantedByName} ({d.grantedByRole})</div>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${d.status === 'active' ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-600'}`}>
+                  {d.status}
+                </span>
+                {d.status === 'active' && (
+                  <button
+                    type="button"
+                    disabled={busyId === d.id}
+                    onClick={() => void handleRevokeDelegation(d.id)}
+                    className="px-2 py-1 text-[11px] font-semibold border border-red-200 text-red-700 rounded hover:bg-red-50 disabled:opacity-40 cursor-pointer"
+                  >
+                    Revoke
+                  </button>
+                )}
+              </div>
+            </div>
+          ))}
+          {delegations.length === 0 && (
+            <p className="py-3 text-slate-500">कोई अस्थायी Conductor अनुमति सक्रिय नहीं है।</p>
           )}
         </div>
       </div>

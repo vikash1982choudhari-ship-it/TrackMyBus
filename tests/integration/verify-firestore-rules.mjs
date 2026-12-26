@@ -147,16 +147,24 @@ async function runFirestoreStaticAudit() {
     const ptBlock = extractMatchBlock(rules, 'push_tokens');
     assert.ok(ptBlock.includes('allow list: if isSuperAdmin();'), 'push_tokens list must be super_admin only');
     assert.ok(ptBlock.includes('existing().uid == request.auth.uid'), 'push_tokens get must be owner only');
+
+    // Hardened /settings and /admins rules verification
+    const settingsBlockHard = extractMatchBlock(rules, 'settings');
+    assert.ok(settingsBlockHard.includes('isSuperAdmin()') && !settingsBlockHard.includes('isAdmin()'), '/settings writes must be strictly isSuperAdmin()');
+
+    const adminsBlockHard = extractMatchBlock(rules, 'admins');
+    assert.ok(adminsBlockHard.includes('resource.data.schoolId == getUserSchoolId()'), '/admins list must be scoped to same school or isSuperAdmin()');
+    assert.ok(adminsBlockHard.includes('belongsToMySchool(existing().schoolId)'), '/admins get must enforce same-school isolation');
   });
 
-  // Record honest review advisories for non-tenant collections
+  // Record honest review advisories for non-tenant collections (should now be 0!)
   const settingsBlock = extractMatchBlock(rules, 'settings');
   if (settingsBlock && settingsBlock.includes('isAdmin()') && !settingsBlock.includes('isSuperAdmin()')) {
-    warnings.push('Advisory: /settings allow create, update currently permits any isAdmin() (consider restricting global map settings to isSuperAdmin() during production review).');
+    warnings.push('Advisory: /settings allow create, update currently permits any isAdmin().');
   }
   const adminsBlock = extractMatchBlock(rules, 'admins');
   if (adminsBlock && adminsBlock.includes('allow list: if isAdmin();')) {
-    warnings.push('Advisory: /admins allow list permits any isAdmin() (consider scoping by schoolId or restricting to isSuperAdmin()).');
+    warnings.push('Advisory: /admins allow list permits any isAdmin().');
   }
 }
 
@@ -323,6 +331,52 @@ async function runTwoSchoolBackendIsolation() {
         body: { status: 'approved' },
       });
       assert.equal(betaElPatch.status, 403);
+
+      // Temporary Conductor Delegation: Principal-only, same-school active driver only, audit logged, revocable
+      const drvA = await req(baseUrl, 'POST', '/api/admin/users', {
+        token: tokPrinA,
+        body: { userId: 'iso_drv_a', displayName: 'Driver Alpha', role: 'driver', password: 'IsoDrvA!2026', mustChangePassword: false },
+      });
+      assert.equal(drvA.status, 201);
+      const tokDrvA = (await req(baseUrl, 'POST', '/api/auth/login', { body: { userId: 'iso_drv_a', password: 'IsoDrvA!2026' } })).json.accessToken;
+
+      // Driver cannot self-grant delegation
+      const selfDel = await req(baseUrl, 'POST', '/api/school/conductor-delegations', {
+        token: tokDrvA,
+        body: { driverUserId: 'iso_drv_a', driverName: 'Driver Alpha', busId: 'bus_iso_a1', reason: 'Self attempt', durationHours: 4 },
+      });
+      assert.equal(selfDel.status, 403);
+
+      // Beta Principal cannot delegate Alpha driver
+      const crossDelGrant = await req(baseUrl, 'POST', '/api/school/conductor-delegations', {
+        token: tokPrinB,
+        body: { driverUserId: 'iso_drv_a', driverName: 'Driver Alpha', busId: 'bus_iso_a1', reason: 'Cross school attempt', durationHours: 4 },
+      });
+      assert.equal(crossDelGrant.status, 403);
+
+      // Alpha Principal grants delegation -> Driver sees it -> Alpha Principal revokes -> audit logs recorded
+      const granted = await req(baseUrl, 'POST', '/api/school/conductor-delegations', {
+        token: tokPrinA,
+        body: { driverUserId: 'iso_drv_a', driverName: 'Driver Alpha', busId: 'bus_iso_a1', reason: 'Conductor on medical leave', durationHours: 6 },
+      });
+      assert.equal(granted.status, 201, JSON.stringify(granted.json));
+      const delId = granted.json.delegation.id;
+
+      const drvSee = await req(baseUrl, 'GET', '/api/school/conductor-delegations', { token: tokDrvA });
+      assert.equal(drvSee.status, 200);
+      assert.equal(drvSee.json.delegations.length, 1);
+
+      const betaRevoke = await req(baseUrl, 'DELETE', `/api/school/conductor-delegations/${delId}`, { token: tokPrinB });
+      assert.equal(betaRevoke.status, 403);
+
+      const revoked = await req(baseUrl, 'DELETE', `/api/school/conductor-delegations/${delId}`, { token: tokPrinA });
+      assert.equal(revoked.status, 200);
+      assert.equal(revoked.json.delegation.status, 'revoked');
+
+      const logsA = await req(baseUrl, 'GET', '/api/tenant/audit-logs', { token: tokPrinA });
+      assert.equal(logsA.status, 200);
+      assert.ok(logsA.json.logs.some((l) => l.action === 'conductor_delegation_granted'));
+      assert.ok(logsA.json.logs.some((l) => l.action === 'conductor_delegation_revoked'));
     });
   } finally {
     if (server) server.close();

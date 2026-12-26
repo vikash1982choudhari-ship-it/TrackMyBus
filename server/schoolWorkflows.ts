@@ -4,6 +4,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import {
   appendAuditLog,
+  getAccountsBySchool,
   requireAuth,
   requireSchoolAdmin,
   type AuthedRequest,
@@ -71,6 +72,25 @@ export interface StopChangeRecord {
   updatedAt: string;
 }
 
+export interface ConductorDelegationRecord {
+  id: string;
+  schoolId: string;
+  driverUserId: string;
+  driverName: string;
+  busId: string;
+  tripId?: string;
+  reason: string;
+  validUntil: string;
+  status: 'active' | 'revoked' | 'expired';
+  grantedByUserId: string;
+  grantedByRole: string;
+  grantedByName: string;
+  revokedByUserId?: string;
+  revokedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 interface WorkflowsStoreData {
   version: number;
   earlyLeaveRequests: Record<string, EarlyLeaveRecord>;
@@ -78,6 +98,7 @@ interface WorkflowsStoreData {
   pushTokens: Record<string, StoredPushToken>;
   pushDispatches: PushDispatchRecord[];
   processedQrIdempotencyKeys: Record<string, string>; // key -> recordedAt ISO
+  conductorDelegations: Record<string, ConductorDelegationRecord>;
 }
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
@@ -93,6 +114,7 @@ function loadStore(): WorkflowsStoreData {
         pushTokens: {},
         pushDispatches: [],
         processedQrIdempotencyKeys: {},
+        conductorDelegations: {},
       };
     }
     const raw = fs.readFileSync(STORE_PATH, 'utf8');
@@ -107,6 +129,10 @@ function loadStore(): WorkflowsStoreData {
         parsed.processedQrIdempotencyKeys && typeof parsed.processedQrIdempotencyKeys === 'object'
           ? parsed.processedQrIdempotencyKeys
           : {},
+      conductorDelegations:
+        parsed.conductorDelegations && typeof parsed.conductorDelegations === 'object'
+          ? parsed.conductorDelegations
+          : {},
     };
   } catch {
     return {
@@ -116,6 +142,7 @@ function loadStore(): WorkflowsStoreData {
       pushTokens: {},
       pushDispatches: [],
       processedQrIdempotencyKeys: {},
+      conductorDelegations: {},
     };
   }
 }
@@ -133,17 +160,23 @@ export function reloadWorkflowsStoreFromDisk(): {
   earlyLeaveRequests: number;
   stopChangeRequests: number;
   pushTokens: number;
+  conductorDelegations: number;
 } {
   store = loadStore();
   return {
     earlyLeaveRequests: Object.keys(store.earlyLeaveRequests).length,
     stopChangeRequests: Object.keys(store.stopChangeRequests).length,
     pushTokens: Object.keys(store.pushTokens).length,
+    conductorDelegations: Object.keys(store.conductorDelegations).length,
   };
 }
 
 function canApproveSchoolRequest(role: string): boolean {
   return role === 'super_admin' || role === 'school_owner' || role === 'principal' || role === 'admin';
+}
+
+function canDelegateConductorRole(role: string): boolean {
+  return role === 'super_admin' || role === 'school_owner' || role === 'principal';
 }
 
 function canCreateEarlyLeave(role: string): boolean {
@@ -214,6 +247,15 @@ const pushDispatchSchema = z.object({
 
 const qrIdempotencySchema = z.object({
   idempotencyKey: z.string().trim().min(6).max(200),
+});
+
+const conductorDelegationCreateSchema = z.object({
+  driverUserId: z.string().trim().min(2).max(64),
+  driverName: z.string().trim().min(2).max(120),
+  busId: z.string().trim().min(1).max(128),
+  tripId: z.string().trim().max(128).optional(),
+  reason: z.string().trim().min(3).max(240),
+  durationHours: z.number().min(1).max(24).optional(),
 });
 
 export function createWorkflowsRouter(): Router {
@@ -631,6 +673,146 @@ export function createWorkflowsRouter(): Router {
     }
     persistStore();
     res.status(201).json({ duplicate: false, recordedAt: now });
+  });
+
+  // ---------------- TEMPORARY CONDUCTOR DELEGATION (PRINCIPAL / OWNER ONLY) ----------------
+
+  function withLiveDelegationStatus(rec: ConductorDelegationRecord): ConductorDelegationRecord {
+    if (rec.status === 'active' && Date.parse(rec.validUntil) <= Date.now()) {
+      return { ...rec, status: 'expired' };
+    }
+    return rec;
+  }
+
+  router.get('/school/conductor-delegations', requireAuth, (req, res) => {
+    const caller = (req as AuthedRequest).authUser!;
+    const reqSchoolId = typeof req.query.schoolId === 'string' ? req.query.schoolId.trim() : undefined;
+    if (caller.role !== 'super_admin' && reqSchoolId && reqSchoolId !== caller.schoolId) {
+      res.status(403).json({ error: 'Cross-school access denied.' });
+      return;
+    }
+    const targetSchoolId = caller.role === 'super_admin' ? reqSchoolId : caller.schoolId;
+    const rows = Object.values(store.conductorDelegations)
+      .filter((r) => !targetSchoolId || r.schoolId === targetSchoolId)
+      .map(withLiveDelegationStatus)
+      .filter((r) => {
+        if (caller.role === 'driver') {
+          return (
+            r.driverUserId.toLowerCase() === caller.displayUserId.toLowerCase() &&
+            r.status === 'active'
+          );
+        }
+        return canApproveSchoolRequest(caller.role) || caller.role === 'conductor';
+      })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    res.json({ delegations: rows });
+  });
+
+  router.post('/school/conductor-delegations', requireAuth, (req, res) => {
+    const caller = (req as AuthedRequest).authUser!;
+    if (!canDelegateConductorRole(caller.role)) {
+      res.status(403).json({
+        error: 'Only an authorized Principal, School Owner, or Super Admin can grant temporary conductor QR permissions.',
+      });
+      return;
+    }
+    const parsed = conductorDelegationCreateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Provide driverUserId, driverName, busId, and reason (3-240 chars).' });
+      return;
+    }
+    const targetSchoolId = caller.role === 'super_admin' ? undefined : caller.schoolId;
+    const matchedDriver = getAccountsBySchool(targetSchoolId).find(
+      (a) => a.displayUserId.toLowerCase() === parsed.data.driverUserId.toLowerCase()
+    );
+    if (!matchedDriver) {
+      res.status(403).json({
+        error: 'Driver account not found inside your school. Cross-school delegation is forbidden.',
+      });
+      return;
+    }
+    if (matchedDriver.role !== 'driver' || matchedDriver.status !== 'active') {
+      res.status(400).json({
+        error: 'Temporary conductor QR permissions can only be granted to an active driver account.',
+      });
+      return;
+    }
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const durationHours = parsed.data.durationHours ?? 8;
+    const validUntil = new Date(nowMs + durationHours * 60 * 60 * 1000).toISOString();
+    const id = `del_${nowMs}_${Math.random().toString(36).slice(2, 7)}`;
+
+    const record: ConductorDelegationRecord = {
+      id,
+      schoolId: matchedDriver.schoolId,
+      driverUserId: matchedDriver.displayUserId,
+      driverName: matchedDriver.displayName || parsed.data.driverName,
+      busId: parsed.data.busId,
+      tripId: parsed.data.tripId || undefined,
+      reason: parsed.data.reason,
+      validUntil,
+      status: 'active',
+      grantedByUserId: caller.displayUserId,
+      grantedByRole: caller.role,
+      grantedByName: caller.displayName,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    store.conductorDelegations[id] = record;
+    persistStore();
+
+    appendAuditLog({
+      schoolId: record.schoolId,
+      actorUserId: caller.displayUserId,
+      actorRole: caller.role,
+      action: 'conductor_delegation_granted',
+      entityType: 'conductor_delegation',
+      entityId: id,
+      summary: `Granted temporary conductor QR permission to driver "${record.driverName}" (${record.driverUserId}) on bus ${record.busId} for ${durationHours}h. Reason: ${record.reason}`,
+    });
+
+    res.status(201).json({ delegation: record });
+  });
+
+  router.delete('/school/conductor-delegations/:id', requireAuth, (req, res) => {
+    const caller = (req as AuthedRequest).authUser!;
+    if (!canDelegateConductorRole(caller.role)) {
+      res.status(403).json({
+        error: 'Only an authorized Principal, School Owner, or Super Admin can revoke temporary conductor permissions.',
+      });
+      return;
+    }
+    const id = String(req.params.id || '').trim();
+    const record = store.conductorDelegations[id];
+    if (!record) {
+      res.status(404).json({ error: 'Delegation record not found.' });
+      return;
+    }
+    if (!assertSchoolMatch(caller, record.schoolId)) {
+      res.status(403).json({ error: 'Cross-school access denied.' });
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    record.status = 'revoked';
+    record.revokedByUserId = caller.displayUserId;
+    record.revokedAt = nowIso;
+    record.updatedAt = nowIso;
+    persistStore();
+
+    appendAuditLog({
+      schoolId: record.schoolId,
+      actorUserId: caller.displayUserId,
+      actorRole: caller.role,
+      action: 'conductor_delegation_revoked',
+      entityType: 'conductor_delegation',
+      entityId: id,
+      summary: `Revoked temporary conductor QR permission for driver "${record.driverName}" (${record.driverUserId}) on bus ${record.busId}.`,
+    });
+
+    res.json({ ok: true, delegation: record });
   });
 
   return router;

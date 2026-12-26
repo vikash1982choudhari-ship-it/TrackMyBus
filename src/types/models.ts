@@ -512,3 +512,21 @@ export interface PushDispatchSummary {
   createdAt: string;
 }
 
+export interface ConductorDelegation {
+  id: string;
+  schoolId: string;
+  driverUserId: string;
+  driverName: string;
+  busId: string;
+  tripId?: string;
+  reason: string;
+  validUntil: string;
+  status: 'active' | 'revoked' | 'expired';
+  grantedByUserId: string;
+  grantedByRole: string;
+  grantedByName: string;
+  revokedByUserId?: string;
+  revokedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}

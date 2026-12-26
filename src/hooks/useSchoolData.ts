@@ -730,7 +730,7 @@ export function useSchoolData(user: User | null, authReady: boolean, schoolId?: 
         };
       }
 
-      // 3. Wrong bus or wrong trip check
+      // 3. Wrong bus check
       if (student.busId !== params.busId && params.stage !== 'school_arrival') {
         await createAlert({
           type: 'qr_issue',
@@ -747,6 +747,34 @@ export function useSchoolData(user: User | null, authReady: boolean, schoolId?: 
           status: 'rejected',
           title: 'Wrong Bus Alert',
           message: `${student.fullName} is NOT assigned to this bus. Please contact the transport desk immediately.`,
+          studentName: student.fullName,
+        };
+      }
+
+      // 3b. Wrong route check
+      const tripDoc = trips.find((t) => t.id === params.tripId);
+      if (
+        tripDoc &&
+        student.routeId &&
+        tripDoc.routeId &&
+        student.routeId !== tripDoc.routeId &&
+        params.stage !== 'school_arrival'
+      ) {
+        await createAlert({
+          type: 'qr_issue',
+          severity: 'high',
+          busId: params.busId,
+          tripId: params.tripId,
+          studentId: student.id,
+          message: `Wrong route scan: ${student.fullName} is assigned to route ${student.routeId}, not trip route ${tripDoc.routeId}.`,
+          reportedByRole: params.scannedByRole,
+          reportedByName: params.scannedByName,
+        });
+        return {
+          ok: false,
+          status: 'rejected',
+          title: 'Wrong Route Alert',
+          message: `${student.fullName} is NOT assigned to this route. Please verify with the transport desk before boarding.`,
           studentName: student.fullName,
         };
       }
@@ -830,7 +858,7 @@ export function useSchoolData(user: User | null, authReady: boolean, schoolId?: 
         handleFirestoreError(err, OperationType.CREATE, `attendance_events/${eventId}`);
       }
     },
-    [uid, qrTokens, students, attendance, stops, createAlert, createNotification, writeAudit]
+    [uid, qrTokens, students, trips, attendance, stops, createAlert, createNotification, writeAudit]
   );
 
   const manualCorrectAttendance = useCallback(

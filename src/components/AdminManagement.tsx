@@ -281,6 +281,7 @@ export function AdminManagement(props: AdminManagementProps) {
 
           <SchoolRequestsPanel
             students={props.students}
+            buses={props.buses}
             onApproveStopChange={async ({ studentId, newPickupStopId, newDropStopId, reason }) => {
               const stu = props.students.find((s) => s.id === studentId);
               if (!stu) return;
