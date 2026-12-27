@@ -1030,6 +1030,12 @@ export function createAuthRouter(): Router {
       }
       clearRateLimit(bucketKey);
       const synced = store.accounts[envId];
+      if (!synced || !synced.role) {
+        res.status(503).json({
+          error: 'Platform Owner account record could not be initialized. Please retry.',
+        });
+        return;
+      }
       synced.lastLoginAt = new Date().toISOString();
       synced.updatedAt = synced.lastLoginAt;
       persistStore();
@@ -1123,6 +1129,12 @@ export function createAuthRouter(): Router {
       }
       clearRateLimit(bucketKey);
       const synced = store.accounts[envSuperId];
+      if (!synced || !synced.role) {
+        res.status(503).json({
+          error: 'Platform Owner account record could not be initialized. Please retry.',
+        });
+        return;
+      }
       synced.lastLoginAt = new Date().toISOString();
       synced.updatedAt = synced.lastLoginAt;
       persistStore();

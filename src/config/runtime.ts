@@ -16,10 +16,10 @@ function stripTrailingSlash(value: string): string {
   return value.trim().replace(/\/+$/, '');
 }
 
-const rawApiBase = (import.meta.env.VITE_API_BASE_URL as string | undefined) || '';
-const rawWsBase = (import.meta.env.VITE_WS_BASE_URL as string | undefined) || '';
-const rawOtaManifestUrl =
-  (import.meta.env.VITE_OTA_MANIFEST_URL as string | undefined) || '';
+const metaEnv = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
+const rawApiBase = metaEnv?.VITE_API_BASE_URL || '';
+const rawWsBase = metaEnv?.VITE_WS_BASE_URL || '';
+const rawOtaManifestUrl = metaEnv?.VITE_OTA_MANIFEST_URL || '';
 
 export const API_BASE_URL = stripTrailingSlash(rawApiBase);
 

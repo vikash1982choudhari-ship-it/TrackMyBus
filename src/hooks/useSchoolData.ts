@@ -51,9 +51,31 @@ export interface ScanValidationResult {
   studentName?: string;
 }
 
+const VALID_USER_ROLES = new Set<UserRole>([
+  'super_admin',
+  'school_owner',
+  'principal',
+  'admin',
+  'teacher',
+  'driver',
+  'conductor',
+  'school_staff',
+  'parent',
+]);
+
+function extractValidRole(data: unknown): UserRole | null {
+  if (!data || typeof data !== 'object') return null;
+  const candidate = (data as Record<string, unknown>).role;
+  return typeof candidate === 'string' && VALID_USER_ROLES.has(candidate as UserRole)
+    ? (candidate as UserRole)
+    : null;
+}
+
 export function useSchoolData(user: User | null, authReady: boolean, schoolId?: string) {
   const activeSchoolId = schoolId && schoolId !== 'platform' ? schoolId : 'school_primary';
-  const [role, setRole] = useState<UserRole>('parent');
+  const [role, setRole] = useState<UserRole | null>(null);
+  const [roleReady, setRoleReady] = useState(false);
+  const [roleError, setRoleError] = useState('');
   const [isAdminUser, setIsAdminUser] = useState(false);
   const [loading, setLoading] = useState(true);
   const [dataError, setDataError] = useState('');
@@ -79,51 +101,66 @@ export function useSchoolData(user: User | null, authReady: boolean, schoolId?: 
   const uid = user?.uid ?? null;
   const email = user?.email ?? '';
 
-  // Resolve user role authoritatively without overwriting staff profiles
+  // Resolve user role authoritatively without defaulting missing profiles to any role
   useEffect(() => {
     if (!authReady) return;
     if (!uid) {
       setLoading(false);
       setIsAdminUser(false);
-      setRole('parent');
+      setRole(null);
+      setRoleError('');
+      setRoleReady(true);
       return;
     }
 
     let cancelled = false;
+    setRoleReady(false);
+    setRoleError('');
     const adminEmailMatch = Boolean(user?.emailVerified && email === INITIAL_ADMIN_EMAIL);
     if (adminEmailMatch) {
       setIsAdminUser(true);
       setRole('admin');
+      setRoleReady(true);
       return;
     }
 
     getDoc(doc(db, 'users', uid))
       .then((snap) => {
         if (cancelled) return;
-        if (snap.exists()) {
-          const data = snap.data() as { role?: UserRole };
-          const fetchedRole: UserRole = data.role || 'parent';
-          setRole(fetchedRole);
-          setIsAdminUser(fetchedRole === 'admin' || fetchedRole === 'principal' || fetchedRole === 'super_admin');
-        } else {
+        if (!snap || !snap.exists()) {
           setIsAdminUser(false);
-          setRole('parent');
-          void setDoc(doc(db, 'users', uid), {
-            uid,
-            displayName: user?.displayName || email.split('@')[0] || 'Parent User',
-            role: 'parent',
-            schoolId: activeSchoolId,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          }).catch(() => {
-            // Non-fatal if doc already exists or verification pending
-          });
+          setRole(null);
+          setRoleError('User profile is missing. Please ask your school administrator to configure your account.');
+          setRoleReady(true);
+          setLoading(false);
+          return;
         }
+        const fetchedRole = extractValidRole(snap.data());
+        if (!fetchedRole) {
+          setIsAdminUser(false);
+          setRole(null);
+          setRoleError('User role is missing or invalid in your profile. Please contact your school administrator.');
+          setRoleReady(true);
+          setLoading(false);
+          return;
+        }
+        setRole(fetchedRole);
+        setIsAdminUser(
+          fetchedRole === 'admin' ||
+            fetchedRole === 'principal' ||
+            fetchedRole === 'school_owner' ||
+            fetchedRole === 'super_admin'
+        );
+        setRoleError('');
+        setRoleReady(true);
       })
       .catch(() => {
         if (cancelled) return;
         setIsAdminUser(false);
-        setRole('parent');
+        setRole(null);
+        setRoleError('Unable to verify your user role profile. Please check your connection and try again.');
+        setRoleReady(true);
+        setLoading(false);
       });
 
     return () => {
@@ -133,7 +170,7 @@ export function useSchoolData(user: User | null, authReady: boolean, schoolId?: 
 
   // One-time load for reference collections & live listeners for real-time operational data
   useEffect(() => {
-    if (!authReady || !uid) return;
+    if (!authReady || !uid || !roleReady || !role) return;
     setLoading(true);
     setDataError('');
 
@@ -269,7 +306,7 @@ export function useSchoolData(user: User | null, authReady: boolean, schoolId?: 
     }
 
     return () => unsubs.forEach((u) => u());
-  }, [authReady, uid, isAdminUser, role, activeSchoolId]);
+  }, [authReady, uid, roleReady, isAdminUser, role, activeSchoolId]);
 
   const refreshReferenceData = useCallback(async () => {
     if (!uid) return;
@@ -314,7 +351,7 @@ export function useSchoolData(user: User | null, authReady: boolean, schoolId?: 
           schoolId: activeSchoolId,
           actorUid: uid,
           actorEmail: email,
-          actorRole: actorRole || role,
+          actorRole: actorRole || role || 'unknown',
           action,
           entityType,
           entityId,
@@ -386,7 +423,7 @@ export function useSchoolData(user: User | null, authReady: boolean, schoolId?: 
           ...(params.studentId ? { studentId: params.studentId } : {}),
           reportedByUid: uid,
           reportedByName: params.reportedByName || user?.displayName || email,
-          reportedByRole: params.reportedByRole || role,
+          reportedByRole: params.reportedByRole || role || 'unknown',
           message: params.message.slice(0, 355),
           ...(typeof params.lat === 'number' ? { lat: params.lat } : {}),
           ...(typeof params.lng === 'number' ? { lng: params.lng } : {}),
@@ -1061,6 +1098,8 @@ export function useSchoolData(user: User | null, authReady: boolean, schoolId?: 
 
   return {
     role,
+    roleReady,
+    roleError,
     isAdminUser,
     loading,
     dataError,

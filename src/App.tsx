@@ -23,6 +23,8 @@ import {
 } from 'lucide-react';
 import { auth, logOut, testConnection } from './lib/firebase.ts';
 import {
+  isAllowedAuthRole,
+  isValidAuthUser,
   logoutSession,
   restoreSession,
   syncTenantMetrics,
@@ -237,14 +239,15 @@ function AppInner() {
 
   const data = useSchoolData(firebaseUser, authReady, backendUser?.schoolId);
 
-  // Authoritative role resolution strictly from backend session or Firebase role profile
-  const effectiveAuthUser = backendUser;
-  const isAuthenticated = Boolean(backendUser || firebaseUser);
-  const effectiveRole: AppAuthRole = backendUser
-    ? backendUser.role
-    : data.isAdminUser
-    ? 'admin'
-    : 'parent';
+  // Authoritative role resolution strictly from verified backend session or verified Firebase role profile.
+  // Never assign a default or fallback role when user/profile/role is missing or invalid.
+  const effectiveAuthUser = isValidAuthUser(backendUser) ? backendUser : null;
+  const isAuthenticated = Boolean(effectiveAuthUser || firebaseUser);
+  const effectiveRole: AppAuthRole | null = effectiveAuthUser
+    ? effectiveAuthUser.role
+    : data.roleReady && isAllowedAuthRole(data.role)
+    ? data.role
+    : null;
   const isAdminSession =
     effectiveRole === 'admin' ||
     effectiveRole === 'principal' ||
@@ -266,7 +269,7 @@ function AppInner() {
 
   // Route automatically to the authenticated role dashboard
   useEffect(() => {
-    if (!authReady || !isAuthenticated || effectiveRole === 'super_admin') return;
+    if (!authReady || !isAuthenticated || !effectiveRole || effectiveRole === 'super_admin') return;
     setPortal(
       effectiveRole === 'principal' || effectiveRole === 'school_owner'
         ? 'admin'
@@ -287,10 +290,10 @@ function AppInner() {
     if (
       !authReady ||
       !firebaseUser ||
-      !backendUser ||
-      (backendUser.role !== 'school_owner' &&
-        backendUser.role !== 'principal' &&
-        backendUser.role !== 'admin') ||
+      !effectiveAuthUser ||
+      (effectiveAuthUser.role !== 'school_owner' &&
+        effectiveAuthUser.role !== 'principal' &&
+        effectiveAuthUser.role !== 'admin') ||
       data.loading
     ) {
       return;
@@ -422,9 +425,9 @@ function AppInner() {
   }, [effectiveRole, data.buses, scopedBuses]);
 
   const socket = useLiveSocket(
-    isAdminSession ? portal : effectiveRole,
+    isAdminSession ? portal : effectiveRole || 'parent',
     allowedBusIds,
-    Boolean(isAuthenticated && authReady),
+    Boolean(isAuthenticated && authReady && effectiveRole),
     {
       schoolId: effectiveRole === 'super_admin' ? undefined : effectiveAuthUser?.schoolId,
     }
@@ -440,8 +443,11 @@ function AppInner() {
   }, [socket.lastEvent]);
 
   const handleCredentialLogin = (user: AuthUser) => {
-    if (!user || !user.role || !ROLE_LABELS[user.role]) {
-      setToast('Login response was invalid. Please verify backend configuration and try again.');
+    if (
+      !isValidAuthUser(user) ||
+      !Object.prototype.hasOwnProperty.call(ROLE_LABELS, user.role)
+    ) {
+      setToast('Login response was invalid (missing or unrecognized user role). Please verify backend configuration and try again.');
       return;
     }
     setBackendUser(user);
@@ -526,23 +532,74 @@ function AppInner() {
     );
   }
 
+  // Block navigation if an authenticated session has no valid verified role (no default role assigned)
+  if (!effectiveRole) {
+    if (firebaseUser && !effectiveAuthUser && !data.roleReady) {
+      return (
+        <>
+          {splashOverlay}
+          <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
+            <div className="max-w-md w-full bg-white border border-slate-200 rounded-2xl p-6 text-center space-y-3">
+              <div className="text-sm font-semibold text-slate-900">Verifying account role...</div>
+              <p className="text-xs text-slate-500">Checking your TrackMyBus profile permissions securely.</p>
+            </div>
+          </div>
+        </>
+      );
+    }
+    return (
+      <>
+        {splashOverlay}
+        <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
+          <div className="max-w-md w-full bg-white border border-red-200 rounded-2xl p-6 space-y-4">
+            <div className="flex items-start gap-2.5 text-red-700">
+              <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5" />
+              <div>
+                <h1 className="text-sm font-semibold text-slate-900">Account Role Unavailable</h1>
+                <p className="mt-1 text-xs text-slate-600 leading-relaxed">
+                  {data.roleError ||
+                    'Your login profile is missing a valid role. For security, TrackMyBus does not assign a default role.'}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handleSecureLogout}
+              className="w-full rounded-xl bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs font-semibold py-2.5 cursor-pointer"
+            >
+              Return to Login
+            </button>
+          </div>
+        </div>
+      </>
+    );
+  }
+
   // Only verified Super Admin sessions can ever open the Platform Owner Console
-  if (effectiveRole === 'super_admin' && backendUser) {
+  if (effectiveRole === 'super_admin' && effectiveAuthUser) {
     return (
       <>
         {splashOverlay}
         <SuperAdminPortal
-          currentUser={backendUser}
+          currentUser={effectiveAuthUser}
           livePackets={socket.liveBuses}
           buses={data.buses}
           routes={data.routes}
           stops={data.stops}
           settings={data.settings}
           onAuthenticated={(user) => {
+            if (!isValidAuthUser(user) || user.role !== 'super_admin') {
+              setToast('Invalid Super Admin authentication response.');
+              return;
+            }
             setBackendUser(user);
             setToast(`Welcome, ${user.displayName} (Platform Owner).`);
           }}
-          onUserUpdated={(updated) => setBackendUser(updated)}
+          onUserUpdated={(updated) => {
+            if (isValidAuthUser(updated)) {
+              setBackendUser(updated);
+            }
+          }}
           onLoggedOut={() => {
             setBackendUser(null);
             setToast(null);

@@ -181,7 +181,7 @@ export interface SchoolRegistrationRequestItem {
   updatedAt: string;
 }
 
-const ALLOWED_AUTH_ROLES = new Set<AppAuthRole>([
+export const ALLOWED_AUTH_ROLES = new Set<AppAuthRole>([
   'super_admin',
   'school_owner',
   'principal',
@@ -193,18 +193,21 @@ const ALLOWED_AUTH_ROLES = new Set<AppAuthRole>([
   'parent',
 ]);
 
+export function isAllowedAuthRole(role: unknown): role is AppAuthRole {
+  return typeof role === 'string' && ALLOWED_AUTH_ROLES.has(role as AppAuthRole);
+}
+
 export function isValidAuthUser(candidate: unknown): candidate is AuthUser {
   if (!candidate || typeof candidate !== 'object') return false;
   const u = candidate as Record<string, unknown>;
   return (
     typeof u.userId === 'string' &&
     u.userId.trim().length > 0 &&
-    typeof u.role === 'string' &&
-    ALLOWED_AUTH_ROLES.has(u.role as AppAuthRole)
+    isAllowedAuthRole(u.role)
   );
 }
 
-function assertValidAuthUser(candidate: unknown, context: string): AuthUser {
+export function assertValidAuthUser(candidate: unknown, context: string): AuthUser {
   if (!isValidAuthUser(candidate)) {
     throw new Error(
       `Invalid authentication response from server during ${context}. Please verify your backend URL (VITE_API_BASE_URL) and try again.`
@@ -534,11 +537,11 @@ export async function createManagedUser(input: {
   phone?: string;
   mustChangePassword?: boolean;
 }): Promise<AuthUser> {
-  const data = await apiRequest<{ user: AuthUser }>('/api/admin/users', {
+  const data = await apiRequest<{ user?: unknown }>('/api/admin/users', {
     method: 'POST',
     body: JSON.stringify(input),
   });
-  return data.user;
+  return assertValidAuthUser(data.user, 'create user');
 }
 
 export async function updateManagedUser(
@@ -554,11 +557,11 @@ export async function updateManagedUser(
     mustChangePassword?: boolean;
   }
 ): Promise<AuthUser> {
-  const data = await apiRequest<{ user: AuthUser }>(
+  const data = await apiRequest<{ user?: unknown }>(
     `/api/admin/users/${encodeURIComponent(userId)}`,
     { method: 'PATCH', body: JSON.stringify(patch) }
   );
-  return data.user;
+  return assertValidAuthUser(data.user, 'update user');
 }
 
 export async function issueUserResetCode(userId: string): Promise<IssuedResetCodeResponse> {
