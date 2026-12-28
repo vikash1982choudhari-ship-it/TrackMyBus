@@ -156,24 +156,42 @@ if (fs.existsSync(mainJavaPath)) {
   }
 }
 
-// 1d. Enable Kotlin plugin in android/app/build.gradle if absent (required to compile .kt files)
+// Detect Android Gradle Plugin major version (AGP 9+ ships built-in Kotlin and rejects legacy kotlin-android plugin)
+const ROOT_GRADLE_PATH = path.join(ANDROID_DIR, 'build.gradle');
+let agpMajorVersion = 8;
+if (fs.existsSync(ROOT_GRADLE_PATH)) {
+  const rootPreview = fs.readFileSync(ROOT_GRADLE_PATH, 'utf8');
+  const agpMatch = rootPreview.match(/com\.android\.tools\.build:gradle:(\d+)\./);
+  if (agpMatch) {
+    agpMajorVersion = Number.parseInt(agpMatch[1], 10);
+  }
+}
+const usesBuiltInKotlin = agpMajorVersion >= 9;
+
+// 1d. Enable Kotlin plugin ONLY for AGP < 9; conditionally wire Firebase Messaging deps when google-services.json exists
 if (fs.existsSync(GRADLE_PATH)) {
   let appGradle = fs.readFileSync(GRADLE_PATH, 'utf8');
   let changed = false;
-  if (!appGradle.includes('kotlin-android') && !appGradle.includes('org.jetbrains.kotlin.android')) {
+  if (!usesBuiltInKotlin && !appGradle.includes('kotlin-android') && !appGradle.includes('org.jetbrains.kotlin.android')) {
     appGradle = appGradle.replace(
       /(apply plugin:\s*'com\.android\.application')/,
       `$1\napply plugin: 'kotlin-android'`
     );
     changed = true;
+  } else if (usesBuiltInKotlin) {
+    console.log(`Detected AGP ${agpMajorVersion}.x (built-in Kotlin) — skipping legacy kotlin-android plugin.`);
   }
   // Conditionally wire Firebase Messaging / google-services ONLY when google-services.json exists
   const gsPath = path.join(ANDROID_DIR, 'app', 'google-services.json');
   const hasGoogleServices = fs.existsSync(gsPath);
   if (hasGoogleServices && !appGradle.includes('TRACKMYBUS_FCM_ENABLED')) {
-    appGradle += `\n// TRACKMYBUS_FCM_ENABLED (only applied when google-services.json is present)\napply plugin: 'com.google.gms.google-services'\ndependencies {\n    implementation platform('com.google.firebase:firebase-bom:33.10.0')\n    implementation 'com.google.firebase:firebase-messaging'\n}\n`;
+    const alreadyAppliesGsPlugin = appGradle.includes("apply plugin: 'com.google.gms.google-services'");
+    const pluginLine = alreadyAppliesGsPlugin
+      ? '// com.google.gms.google-services already handled by Capacitor template\n'
+      : "apply plugin: 'com.google.gms.google-services'\n";
+    appGradle += `\n// TRACKMYBUS_FCM_ENABLED (only applied when google-services.json is present)\n${pluginLine}dependencies {\n    implementation platform('com.google.firebase:firebase-bom:33.10.0')\n    implementation 'com.google.firebase:firebase-messaging'\n}\n`;
     changed = true;
-    console.log('Detected google-services.json — applied com.google.gms.google-services plugin & Firebase Messaging dependency.');
+    console.log('Detected google-services.json — wired Firebase Messaging dependency (no duplicate plugin).');
   } else if (!hasGoogleServices) {
     console.log('No android/app/google-services.json found — skipping FCM native plugin wiring (APK builds cleanly without fake push).');
   }
@@ -182,12 +200,22 @@ if (fs.existsSync(GRADLE_PATH)) {
   }
 }
 
-// Ensure kotlin-gradle-plugin (and conditionally google-services plugin) exist in root android/build.gradle
-const ROOT_GRADLE_PATH = path.join(ANDROID_DIR, 'build.gradle');
+// 1e. Ensure ProGuard/R8 keep rules protect TrackMyBus native GPS plugin, service & boot receiver (release minifyEnabled = true)
+const PROGUARD_PATH = path.join(ANDROID_DIR, 'app', 'proguard-rules.pro');
+if (fs.existsSync(PROGUARD_PATH)) {
+  const proguard = fs.readFileSync(PROGUARD_PATH, 'utf8');
+  if (!proguard.includes('TRACKMYBUS_NATIVE_KEEP_RULES')) {
+    const keepBlock = `\n# TRACKMYBUS_NATIVE_KEEP_RULES\n-keep class ${VERSION_META.androidPackageId}.TrackMyBusLocationPlugin { *; }\n-keep class ${VERSION_META.androidPackageId}.TrackMyBusLocationService { *; }\n-keep class ${VERSION_META.androidPackageId}.TrackMyBusBootReceiver { *; }\n`;
+    fs.writeFileSync(PROGUARD_PATH, proguard + keepBlock, 'utf8');
+    console.log('Added R8/ProGuard keep rules for TrackMyBus native GPS components.');
+  }
+}
+
+// Ensure kotlin-gradle-plugin (only AGP < 9) and google-services classpath (if missing) exist in root android/build.gradle
 if (fs.existsSync(ROOT_GRADLE_PATH)) {
   let rootGradle = fs.readFileSync(ROOT_GRADLE_PATH, 'utf8');
   let rootChanged = false;
-  if (!rootGradle.includes('kotlin-gradle-plugin')) {
+  if (!usesBuiltInKotlin && !rootGradle.includes('kotlin-gradle-plugin')) {
     rootGradle = rootGradle.replace(
       /(classpath\s+'com\.android\.tools\.build:gradle:[^']+')/,
       `$1\n        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:1.9.24"`

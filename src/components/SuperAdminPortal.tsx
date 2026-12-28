@@ -150,6 +150,7 @@ export function SuperAdminPortal({
   const [mapSelectedBusId, setMapSelectedBusId] = useState<string | null>(null);
   const [reportFilter, setReportFilter] = useState<'all' | 'active' | 'inactive' | 'suspended'>('all');
   const [schoolSearch, setSchoolSearch] = useState('');
+  const [overviewFilter, setOverviewFilter] = useState<'all' | 'active' | 'inactive' | 'suspended' | 'on_road'>('all');
   const [loadingData, setLoadingData] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -967,16 +968,16 @@ export function SuperAdminPortal({
       )}
 
       {/* Desktop Sidebar */}
-      <aside className="hidden lg:flex lg:flex-col lg:w-64 bg-white border-r border-slate-200 shrink-0">
-        <div className="h-16 px-4 flex items-center border-b border-slate-200">
-          <TrackMyBusLogo size={34} withWordmark wordmarkClassName="text-base" />
+      <aside className="hidden lg:flex lg:flex-col lg:w-64 bg-[#0F172A] text-white border-r border-slate-800 shrink-0">
+        <div className="h-16 px-4 flex items-center border-b border-slate-800">
+          <TrackMyBusLogo size={34} withWordmark wordmarkClassName="text-base text-white" />
         </div>
-        <div className="px-4 py-3 border-b border-slate-100 bg-blue-50/50">
-          <div className="text-[11px] font-bold uppercase tracking-wider text-[#1E3A8A] flex items-center gap-1.5">
-            <ShieldCheck className="w-3.5 h-3.5 text-[#1D4ED8]" />
-            Platform Owner
+        <div className="px-4 py-3 border-b border-slate-800 bg-slate-900/60">
+          <div className="text-[11px] font-bold uppercase tracking-wider text-amber-400 flex items-center gap-1.5">
+            <ShieldCheck className="w-3.5 h-3.5 text-amber-400" />
+            Super Admin
           </div>
-          <div className="text-xs text-slate-600 mt-0.5">Centralized Multi-School Control</div>
+          <div className="text-xs text-slate-300 mt-0.5">Attached Schools Overview</div>
         </div>
 
         <nav className="flex-1 p-3 space-y-1">
@@ -995,8 +996,8 @@ export function SuperAdminPortal({
                 onClick={() => setActiveTab(item.id)}
                 className={`w-full flex items-center justify-between gap-2 px-3 py-2 text-sm font-medium rounded-lg transition-colors cursor-pointer ${
                   active
-                    ? 'bg-[#1D4ED8] text-white'
-                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                    ? 'bg-amber-400 text-slate-950 font-semibold'
+                    : 'text-slate-300 hover:bg-white/10 hover:text-white'
                 }`}
               >
                 <span className="flex items-center gap-2.5 min-w-0">
@@ -1006,7 +1007,7 @@ export function SuperAdminPortal({
                 {pendingCount > 0 && (
                   <span
                     className={`px-1.5 py-0.5 text-[10px] font-bold rounded ${
-                      active ? 'bg-white text-[#1D4ED8]' : 'bg-amber-100 text-amber-800'
+                      active ? 'bg-slate-950 text-amber-400' : 'bg-amber-400/20 text-amber-300'
                     }`}
                   >
                     {pendingCount}
@@ -1058,14 +1059,14 @@ export function SuperAdminPortal({
 
       {/* Main Content */}
       <div className="flex-1 min-w-0 flex flex-col">
-        <header className="h-16 bg-white border-b border-slate-200 px-4 lg:px-8 flex items-center justify-between gap-4 sticky top-0 z-20">
+        <header className="h-16 bg-[#0F172A] text-white border-b border-slate-800 px-4 lg:px-8 flex items-center justify-between gap-4 sticky top-0 z-20">
           <div className="flex items-center gap-3 min-w-0">
             <div className="lg:hidden">
               <TrackMyBusLogo size={30} />
             </div>
             <div>
-              <h1 className="font-display text-base font-bold text-slate-900 truncate">
-                {NAV_ITEMS.find((i) => i.id === activeTab)?.label}
+              <h1 className="font-display text-base font-bold text-white truncate">
+                {activeTab === 'overview' ? 'Super Admin Dashboard' : NAV_ITEMS.find((i) => i.id === activeTab)?.label}
               </h1>
             </div>
           </div>
@@ -1150,354 +1151,171 @@ export function SuperAdminPortal({
             </div>
           )}
 
-          {/* OVERVIEW TAB */}
-          {activeTab === 'overview' && (
-            <>
-              <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-                {[
-                  {
-                    label: 'Registered Schools',
-                    value: totals.totalSchools,
-                    sub: `${totals.activeSchools} active`,
-                    icon: Building2,
-                    tint: 'text-[#1D4ED8] bg-blue-50',
-                  },
-                  {
-                    label: 'Total Students',
-                    value: totals.totalStudents,
-                    sub: 'Across all schools',
-                    icon: Users,
-                    tint: 'text-emerald-700 bg-emerald-50',
-                  },
-                  {
-                    label: 'Total Buses',
-                    value: totals.totalBuses,
-                    sub: `${totals.totalRoutes} routes configured`,
-                    icon: BusFront,
-                    tint: 'text-amber-700 bg-amber-50',
-                  },
-                  {
-                    label: 'Active Trips',
-                    value: totals.activeTrips,
-                    sub: `${totals.openAlerts} open alerts`,
-                    icon: Activity,
-                    tint: totals.openAlerts > 0 ? 'text-red-700 bg-red-50' : 'text-[#1E3A8A] bg-blue-50',
-                  },
-                  {
-                    label: 'Drivers',
-                    value: totals.totalDrivers,
-                    sub: 'Assigned fleet drivers',
-                    icon: UserIcon,
-                    tint: 'text-slate-700 bg-slate-100',
-                  },
-                  {
-                    label: 'Conductors',
-                    value: totals.totalConductors,
-                    sub: 'QR attendance crew',
-                    icon: ShieldCheck,
-                    tint: 'text-slate-700 bg-slate-100',
-                  },
-                  {
-                    label: 'User Accounts',
-                    value: totals.totalUserAccounts,
-                    sub: 'Verified platform logins',
-                    icon: KeyRound,
-                    tint: 'text-[#1D4ED8] bg-blue-50',
-                  },
-                  {
-                    label: 'Open Safety Alerts',
-                    value: totals.openAlerts,
-                    sub: 'Platform-wide queue',
-                    icon: AlertTriangle,
-                    tint: totals.openAlerts > 0 ? 'text-red-700 bg-red-50' : 'text-emerald-700 bg-emerald-50',
-                  },
-                ].map((kpi) => {
-                  const Icon = kpi.icon;
-                  return (
-                    <div
-                      key={kpi.label}
-                      className="rounded-2xl bg-white border border-slate-200 p-4 flex items-start justify-between gap-3"
-                    >
-                      <div>
-                        <div className="text-xs font-medium text-slate-500">{kpi.label}</div>
-                        <div className="mt-1 font-display text-2xl font-bold text-slate-900 tabular-nums">
-                          {kpi.value}
-                        </div>
-                        <div className="mt-0.5 text-[11px] text-slate-500">{kpi.sub}</div>
-                      </div>
-                      <div className={`p-2 rounded-xl shrink-0 ${kpi.tint}`}>
-                        <Icon className="w-4 h-4" />
+          {/* OVERVIEW TAB — STRICTLY MINIMAL: 3 KPIs + Search + Filters + Attached Schools List ONLY */}
+          {activeTab === 'overview' && (() => {
+            const query = schoolSearch.trim().toLowerCase();
+            const minimalFilteredSchools = schools.filter((s) => {
+              if (overviewFilter === 'on_road' && (s.counts.activeTrips || 0) <= 0) return false;
+              if (
+                (overviewFilter === 'active' ||
+                  overviewFilter === 'inactive' ||
+                  overviewFilter === 'suspended') &&
+                s.status !== overviewFilter
+              ) {
+                return false;
+              }
+              if (!query) return true;
+              return (
+                s.name.toLowerCase().includes(query) ||
+                s.code.toLowerCase().includes(query) ||
+                (s.city || '').toLowerCase().includes(query) ||
+                (s.state || '').toLowerCase().includes(query)
+              );
+            });
+
+            return (
+              <div className="space-y-6">
+                {/* ONLY 3 KPIs: Attached Schools, Buses On Road, Total Students */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  <div className="rounded-2xl bg-white border border-slate-200 p-5 flex items-start justify-between gap-3">
+                    <div>
+                      <div className="text-xs font-medium text-slate-500">Attached Schools</div>
+                      <div className="mt-1.5 font-display text-3xl font-bold text-slate-900 tabular-nums">
+                        {totals.totalSchools}
                       </div>
                     </div>
-                  );
-                })}
-              </div>
-
-              {/* Platform Live Fleet Map */}
-              <div className="rounded-2xl bg-white border border-slate-200 p-5 space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div>
-                    <h2 className="font-display text-sm font-bold text-slate-900">
-                      Platform Live Fleet Map
-                    </h2>
-                    <p className="text-xs text-slate-500">
-                      Real-time yellow school bus markers across authorized TrackMyBus schools
-                    </p>
+                    <div className="w-10 h-10 rounded-xl bg-[#0F172A] text-amber-400 flex items-center justify-center shrink-0">
+                      <Building2 className="w-5 h-5" />
+                    </div>
                   </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <select
-                      aria-label="Filter map by school"
-                      value={mapSchoolFilter}
-                      onChange={(e) => {
-                        setMapSchoolFilter(e.target.value);
-                        setMapSelectedBusId(null);
-                      }}
-                      className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700"
-                    >
-                      <option value="all">All Schools ({buses.length} buses)</option>
-                      {schools.map((s) => {
-                        const count = buses.filter((b) => b.schoolId === s.schoolId).length;
-                        return (
-                          <option key={s.schoolId} value={s.schoolId}>
-                            {s.code} — {s.name} ({count})
-                          </option>
-                        );
-                      })}
-                    </select>
+                  <div className="rounded-2xl bg-white border border-slate-200 p-5 flex items-start justify-between gap-3">
+                    <div>
+                      <div className="text-xs font-medium text-slate-500">Buses On Road</div>
+                      <div className="mt-1.5 font-display text-3xl font-bold text-emerald-700 tabular-nums">
+                        {totals.activeTrips}
+                      </div>
+                    </div>
+                    <div className="w-10 h-10 rounded-xl bg-emerald-50 text-emerald-700 flex items-center justify-center shrink-0">
+                      <BusFront className="w-5 h-5" />
+                    </div>
+                  </div>
+                  <div className="rounded-2xl bg-white border border-slate-200 p-5 flex items-start justify-between gap-3">
+                    <div>
+                      <div className="text-xs font-medium text-slate-500">Total Students</div>
+                      <div className="mt-1.5 font-display text-3xl font-bold text-slate-900 tabular-nums">
+                        {totals.totalStudents}
+                      </div>
+                    </div>
+                    <div className="w-10 h-10 rounded-xl bg-amber-50 text-amber-700 flex items-center justify-center shrink-0">
+                      <Users className="w-5 h-5" />
+                    </div>
                   </div>
                 </div>
 
-                {mapFilteredBuses.length > 0 ? (
-                  <>
-                    <div className="flex flex-wrap gap-2">
-                      {mapFilteredBuses.map((bus) => {
-                        const pkt = livePackets[bus.id];
-                        const freshness = getGpsFreshness(
-                          pkt?.updatedAt ?? bus.lastGpsAt,
-                          settings?.staleThresholdSec || 45
-                        );
-                        const isSelected = mapSelectedBusId === bus.id;
-                        return (
-                          <button
-                            key={bus.id}
-                            type="button"
-                            onClick={() => setMapSelectedBusId(bus.id)}
-                            className={`inline-flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs transition-colors cursor-pointer ${
-                              isSelected
-                                ? 'border-[#1D4ED8] bg-blue-50 text-[#1E3A8A]'
-                                : 'border-slate-200 bg-slate-50/70 text-slate-800 hover:bg-slate-100'
-                            }`}
-                          >
-                            <SchoolBusMapMarker
-                              busNumber={bus.busNumber}
-                              freshness={freshness}
-                              gpsSource={pkt?.gpsSource}
-                              driverState={pkt?.driverState}
-                              size="sm"
-                              showLabel={false}
-                            />
-                            <span className="font-mono font-bold">{bus.busNumber}</span>
-                            <span className="text-[11px] text-slate-500">
-                              {formatRelativeTime(pkt?.updatedAt ?? bus.lastGpsAt)}
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
-
-                    <LiveBusMap
-                      buses={mapFilteredBuses}
-                      livePackets={livePackets}
-                      routes={mapFilteredRoutes}
-                      stops={mapFilteredStops}
-                      selectedBusId={mapSelectedBusId}
-                      schoolName={mapSchoolName}
-                      activeProvider={settings?.activeProvider ?? overview?.platformSettings.activeProvider}
-                      routingProvider={settings?.routingProvider ?? overview?.platformSettings.routingProvider}
-                      autoFallbackToOsm={settings?.autoFallbackToOsm ?? overview?.platformSettings.autoFallbackToOsm}
-                      osmTileUrl={settings?.osmTileUrl ?? overview?.platformSettings.osmTileUrl}
-                      osmAttribution={settings?.osmAttribution ?? overview?.platformSettings.osmAttribution}
-                      osrmBaseUrl={settings?.osrmBaseUrl ?? overview?.platformSettings.osrmBaseUrl}
-                      staleThresholdSec={settings?.staleThresholdSec}
-                      heightClass="h-[380px]"
-                      onSelectBus={setMapSelectedBusId}
-                    />
-                  </>
-                ) : (
-                  <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 p-6 text-center text-xs text-slate-500">
-                    No active fleet buses match this school filter yet.
-                  </div>
-                )}
-              </div>
-
-              <div className="grid grid-cols-1 xl:grid-cols-5 gap-6">
-                <div className="xl:col-span-3 rounded-2xl bg-white border border-slate-200 p-5">
-                  <div className="flex items-center justify-between mb-4">
-                    <div>
-                      <h2 className="font-display text-sm font-bold text-slate-900">
-                        School Fleet Comparison
-                      </h2>
-                      <p className="text-xs text-slate-500">
-                        Students, buses, and crew count across registered schools
-                      </p>
-                    </div>
-                  </div>
-                  {chartData.length === 0 ? (
-                    <div className="h-64 flex flex-col items-center justify-center text-center text-xs text-slate-500 gap-3">
-                      <Building2 className="w-8 h-8 text-slate-300" />
-                      <p>No schools registered yet. Register your first school to view live metrics.</p>
+                {/* Search & Filters */}
+                <div className="rounded-2xl bg-white border border-slate-200 p-4 flex flex-col md:flex-row md:items-center gap-3">
+                  <input
+                    type="search"
+                    value={schoolSearch}
+                    onChange={(e) => setSchoolSearch(e.target.value)}
+                    placeholder="Search attached schools by name, code, or city..."
+                    aria-label="Search attached schools"
+                    className="flex-1 px-3.5 py-2.5 text-xs border border-slate-200 rounded-xl bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-amber-400 min-h-[42px]"
+                  />
+                  <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-xl overflow-x-auto">
+                    {([
+                      { id: 'all', label: 'All' },
+                      { id: 'active', label: 'Active' },
+                      { id: 'on_road', label: 'On Road' },
+                      { id: 'inactive', label: 'Inactive' },
+                      { id: 'suspended', label: 'Suspended' },
+                    ] as const).map((f) => (
                       <button
+                        key={f.id}
                         type="button"
-                        onClick={() => {
-                          setActiveTab('schools');
-                          setShowCreateForm(true);
-                        }}
-                        className="px-4 py-2 rounded-lg bg-[#1D4ED8] text-white font-semibold cursor-pointer hover:bg-[#1E40AF]"
+                        onClick={() => setOverviewFilter(f.id)}
+                        className={`px-3 py-1.5 text-xs font-semibold rounded-lg whitespace-nowrap cursor-pointer transition-colors ${
+                          overviewFilter === f.id
+                            ? 'bg-[#0F172A] text-amber-400'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
                       >
-                        Register First School
+                        {f.label}
                       </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Attached Schools List ONLY */}
+                <div className="rounded-2xl bg-white border border-slate-200 overflow-hidden">
+                  <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-2">
+                    <h2 className="font-display text-sm font-bold text-slate-900">
+                      Attached Schools ({minimalFilteredSchools.length})
+                    </h2>
+                  </div>
+
+                  {minimalFilteredSchools.length === 0 ? (
+                    <div className="p-8 text-center text-xs text-slate-500">
+                      {schools.length === 0
+                        ? 'No schools attached yet.'
+                        : 'No attached schools match your search or filter.'}
                     </div>
                   ) : (
-                    <div className="h-64">
-                      <ResponsiveContainer width="100%" height="100%">
-                        <BarChart data={chartData}>
-                          <CartesianGrid strokeDasharray="3 3" stroke="#E2E8F0" />
-                          <XAxis dataKey="name" tick={{ fontSize: 11, fill: '#475569' }} />
-                          <YAxis tick={{ fontSize: 11, fill: '#475569' }} />
-                          <Tooltip />
-                          <Legend wrapperStyle={{ fontSize: '12px' }} />
-                          <Bar dataKey="Students" fill="#1D4ED8" radius={[4, 4, 0, 0]} />
-                          <Bar dataKey="Buses" fill="#FACC15" radius={[4, 4, 0, 0]} />
-                          <Bar dataKey="Crew" fill="#0F766E" radius={[4, 4, 0, 0]} />
-                        </BarChart>
-                      </ResponsiveContainer>
-                    </div>
-                  )}
-                </div>
-
-                <div className="xl:col-span-2 rounded-2xl bg-white border border-slate-200 p-5 flex flex-col">
-                  <div className="flex items-center justify-between mb-4">
-                    <div>
-                      <h2 className="font-display text-sm font-bold text-slate-900">
-                        Global Map Configuration
-                      </h2>
-                      <p className="text-xs text-slate-500">Applies across TrackMyBus tenants</p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('settings')}
-                      className="text-xs font-semibold text-[#1D4ED8] hover:text-[#1E3A8A] cursor-pointer"
-                    >
-                      Configure
-                    </button>
-                  </div>
-                  <div className="space-y-3 text-xs">
-                    <div className="flex justify-between py-2 border-b border-slate-100">
-                      <span className="text-slate-500">Active Map Provider</span>
-                      <span className="font-semibold text-slate-900 uppercase">
-                        {overview?.platformSettings.activeProvider === 'google'
-                          ? 'Google Maps'
-                          : 'OpenStreetMap (OSM)'}
-                      </span>
-                    </div>
-                    <div className="flex justify-between py-2 border-b border-slate-100">
-                      <span className="text-slate-500">Routing Engine</span>
-                      <span className="font-semibold text-slate-900 uppercase">
-                        {overview?.platformSettings.routingProvider || 'osrm'}
-                      </span>
-                    </div>
-                    <div className="flex justify-between py-2 border-b border-slate-100">
-                      <span className="text-slate-500">Auto-Fallback to OSM</span>
-                      <span className="font-semibold text-emerald-700">
-                        {overview?.platformSettings.autoFallbackToOsm ? 'Enabled' : 'Disabled'}
-                      </span>
-                    </div>
-                    <div className="flex justify-between py-2 border-b border-slate-100">
-                      <span className="text-slate-500">School Map Override</span>
-                      <span className="font-semibold text-slate-900">
-                        {overview?.platformSettings.allowSchoolMapOverride ? 'Allowed' : 'Locked Global'}
-                      </span>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveTab('schools');
-                      setShowCreateForm(true);
-                    }}
-                    className="mt-auto pt-4 inline-flex items-center justify-center gap-2 w-full rounded-xl bg-[#1D4ED8] hover:bg-[#1E40AF] text-white font-semibold text-xs py-2.5 cursor-pointer"
-                  >
-                    <PlusCircle className="w-4 h-4" />
-                    Register New School
-                  </button>
-                </div>
-              </div>
-
-              {/* Quick School List */}
-              {schools.length > 0 && (
-                <div className="rounded-2xl bg-white border border-slate-200 overflow-hidden">
-                  <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
-                    <h2 className="font-display text-sm font-bold text-slate-900">
-                      Registered Schools Summary
-                    </h2>
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('schools')}
-                      className="text-xs font-semibold text-[#1D4ED8] hover:text-[#1E3A8A] cursor-pointer"
-                    >
-                      Manage All
-                    </button>
-                  </div>
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left border-collapse text-xs">
-                      <thead>
-                        <tr className="bg-slate-50 border-b border-slate-200 text-[10px] uppercase tracking-wider text-slate-500">
-                          <th className="py-3 px-4 font-semibold">School</th>
-                          <th className="py-3 px-4 font-semibold">City</th>
-                          <th className="py-3 px-4 font-semibold">Principal</th>
-                          <th className="py-3 px-4 font-semibold">Students</th>
-                          <th className="py-3 px-4 font-semibold">Buses</th>
-                          <th className="py-3 px-4 font-semibold">Plan</th>
-                          <th className="py-3 px-4 font-semibold">Status</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {schools.map((s) => (
-                          <tr key={s.schoolId} className="hover:bg-slate-50/70">
-                            <td className="py-3 px-4">
-                              <div className="font-semibold text-slate-900">{s.name}</div>
-                              <div className="font-mono text-[11px] text-slate-500">{s.code}</div>
-                            </td>
-                            <td className="py-3 px-4 text-slate-700">{s.city}, {s.state}</td>
-                            <td className="py-3 px-4">
-                              <div className="text-slate-800">{s.principalName}</div>
-                              <div className="font-mono text-[11px] text-slate-500">{s.principalUserId}</div>
-                            </td>
-                            <td className="py-3 px-4 tabular-nums font-medium">{s.counts.students}</td>
-                            <td className="py-3 px-4 tabular-nums font-medium">{s.counts.buses}</td>
-                            <td className="py-3 px-4 capitalize text-slate-700">{s.subscription?.plan || 'standard'}</td>
-                            <td className="py-3 px-4">
+                    <div className="divide-y divide-slate-100">
+                      {minimalFilteredSchools.map((s) => (
+                        <div
+                          key={s.schoolId}
+                          className="px-5 py-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 hover:bg-slate-50/70 transition-colors"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-semibold text-sm text-slate-900 truncate">
+                              {s.name}
+                            </div>
+                            <div className="text-xs text-slate-500 mt-0.5 flex flex-wrap items-center gap-2">
+                              <span className="font-mono">{s.code}</span>
+                              <span aria-hidden="true">·</span>
                               <span
                                 className={`font-semibold capitalize ${
                                   s.status === 'active'
                                     ? 'text-emerald-700'
                                     : s.status === 'suspended'
-                                    ? 'text-red-600'
+                                    ? 'text-red-700'
                                     : 'text-slate-500'
                                 }`}
                               >
                                 {s.status}
                               </span>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-3 gap-4 sm:gap-6 shrink-0 text-right">
+                            <div>
+                              <div className="text-[11px] text-slate-500">On-Road Buses</div>
+                              <div className="font-mono text-sm font-bold text-emerald-700 tabular-nums">
+                                {s.counts.activeTrips}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-[11px] text-slate-500">Active Trips</div>
+                              <div className="font-mono text-sm font-bold text-slate-900 tabular-nums">
+                                {s.counts.activeTrips}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-[11px] text-slate-500">Total Students</div>
+                              <div className="font-mono text-sm font-bold text-slate-900 tabular-nums">
+                                {s.counts.students}
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
-              )}
-            </>
-          )}
+              </div>
+            );
+          })()}
 
           {/* SCHOOL REGISTRATION REQUESTS TAB */}
           {activeTab === 'requests' && (

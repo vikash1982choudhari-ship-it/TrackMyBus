@@ -541,6 +541,47 @@ async function runConfigureAndroidDryRun() {
       assert.ok(appGradle2.includes('firebase-messaging'));
       assert.ok(rootGradle2.includes('com.google.gms:google-services:4.4.2'));
       assert.ok(rootGradle2.includes('kotlin-gradle-plugin:1.9.24'));
+
+      // Run 3: Capacitor 9 / AGP 9.4.1 template (built-in Kotlin + existing google-services plugin)
+      const tmpAgp9 = fs.mkdtempSync(path.join(os.tmpdir(), 'tmb-agp9-'));
+      try {
+        fs.copyFileSync(path.join(ORIGINAL_CWD, 'version.json'), path.join(tmpAgp9, 'version.json'));
+        fs.mkdirSync(path.join(tmpAgp9, 'scripts', 'android-native'), { recursive: true });
+        fs.copyFileSync(path.join(ORIGINAL_CWD, 'scripts', 'configure-android.mjs'), path.join(tmpAgp9, 'scripts', 'configure-android.mjs'));
+        for (const f of fs.readdirSync(path.join(ORIGINAL_CWD, 'scripts', 'android-native'))) {
+          fs.copyFileSync(path.join(ORIGINAL_CWD, 'scripts', 'android-native', f), path.join(tmpAgp9, 'scripts', 'android-native', f));
+        }
+        const app9 = path.join(tmpAgp9, 'android', 'app');
+        const mainJava9 = path.join(app9, 'src', 'main', 'java', 'com', 'trackmybus', 'app');
+        fs.mkdirSync(mainJava9, { recursive: true });
+        fs.mkdirSync(path.join(app9, 'src', 'main', 'res', 'values'), { recursive: true });
+        fs.writeFileSync(
+          path.join(tmpAgp9, 'android', 'build.gradle'),
+          `buildscript { dependencies { classpath 'com.android.tools.build:gradle:9.4.1'\n classpath 'com.google.gms:google-services:4.5.0' } }\n`
+        );
+        fs.writeFileSync(
+          path.join(app9, 'build.gradle'),
+          `apply plugin: 'com.android.application'\nandroid { defaultConfig { applicationId "com.getcapacitor.app" } buildTypes { release { minifyEnabled true } } }\ntry { def s = file('google-services.json'); if (s.text) { apply plugin: 'com.google.gms.google-services' } } catch (Exception e) {}\n`
+        );
+        fs.writeFileSync(path.join(app9, 'proguard-rules.pro'), '# Default\n');
+        fs.writeFileSync(path.join(app9, 'src', 'main', 'AndroidManifest.xml'), `<manifest><application><activity android:name=".MainActivity" /></application></manifest>\n`);
+        fs.writeFileSync(path.join(mainJava9, 'MainActivity.java'), `package com.trackmybus.app;\nimport com.getcapacitor.BridgeActivity;\npublic class MainActivity extends BridgeActivity {}\n`);
+        fs.writeFileSync(path.join(app9, 'src', 'main', 'res', 'values', 'strings.xml'), `<resources><string name="app_name">Old</string><string name="title_activity_main">Old</string><string name="package_name">old</string><string name="custom_url_scheme">old</string></resources>\n`);
+        fs.writeFileSync(path.join(app9, 'google-services.json'), JSON.stringify({ project_info: { project_id: 'gen-lang-client-0637910326' }, client: [{ client_info: { android_client_info: { package_name: 'com.trackmybus.app' } } }] }));
+
+        execFileSync('node', ['scripts/configure-android.mjs'], { cwd: tmpAgp9 });
+        const root9 = fs.readFileSync(path.join(tmpAgp9, 'android', 'build.gradle'), 'utf8');
+        const appG9 = fs.readFileSync(path.join(app9, 'build.gradle'), 'utf8');
+        const pg9 = fs.readFileSync(path.join(app9, 'proguard-rules.pro'), 'utf8');
+        assert.ok(!root9.includes('kotlin-gradle-plugin'), 'AGP 9 must NOT receive legacy kotlin-gradle-plugin');
+        assert.ok(!appG9.includes("apply plugin: 'kotlin-android'"), 'AGP 9 must NOT receive legacy kotlin-android');
+        assert.equal((appG9.match(/apply plugin: 'com\.google\.gms\.google-services'/g) || []).length, 1, 'google-services plugin must NOT be duplicated');
+        assert.ok(appG9.includes('firebase-messaging'));
+        assert.ok(appG9.includes('applicationId "com.trackmybus.app"'));
+        assert.ok(pg9.includes('TrackMyBusLocationPlugin'));
+      } finally {
+        fs.rmSync(tmpAgp9, { recursive: true, force: true });
+      }
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }

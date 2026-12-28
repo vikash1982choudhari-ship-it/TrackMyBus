@@ -546,6 +546,16 @@ function isHttpsRequest(req: Request): boolean {
   return fwd === 'https';
 }
 
+function isNativeWebViewOrigin(req: Request): boolean {
+  const origin = String(req.headers.origin || '').trim().toLowerCase().replace(/\/+$/, '');
+  return (
+    origin === 'https://localhost' ||
+    origin === 'https://localhost:443' ||
+    origin === 'capacitor://localhost' ||
+    origin === 'ionic://localhost'
+  );
+}
+
 function setSessionCookie(req: Request, res: Response, rawToken: string): void {
   const maxAge = Math.floor(SESSION_TTL_MS / 1000);
   const parts = [
@@ -555,7 +565,10 @@ function setSessionCookie(req: Request, res: Response, rawToken: string): void {
     'HttpOnly',
   ];
   if (isHttpsRequest(req)) {
-    parts.push('SameSite=None', 'Secure', 'Partitioned');
+    parts.push('SameSite=None', 'Secure');
+    if (!isNativeWebViewOrigin(req)) {
+      parts.push('Partitioned');
+    }
   } else {
     parts.push('SameSite=Strict');
   }
@@ -565,7 +578,10 @@ function setSessionCookie(req: Request, res: Response, rawToken: string): void {
 function clearSessionCookie(req: Request, res: Response): void {
   const parts = [`${SESSION_COOKIE_NAME}=`, 'Path=/', 'Max-Age=0', 'HttpOnly'];
   if (isHttpsRequest(req)) {
-    parts.push('SameSite=None', 'Secure', 'Partitioned');
+    parts.push('SameSite=None', 'Secure');
+    if (!isNativeWebViewOrigin(req)) {
+      parts.push('Partitioned');
+    }
   } else {
     parts.push('SameSite=Strict');
   }

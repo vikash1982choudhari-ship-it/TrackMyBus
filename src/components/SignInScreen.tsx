@@ -16,9 +16,10 @@ import { TrackMyBusLogo } from './TrackMyBusLogo.tsx';
 interface SignInScreenProps {
   onCredentialLogin: (user: AuthUser) => void;
   onReplaySplash?: () => void;
+  startupWarning?: string | null;
 }
 
-export function SignInScreen({ onCredentialLogin }: SignInScreenProps) {
+export function SignInScreen({ onCredentialLogin, startupWarning }: SignInScreenProps) {
   const [userId, setUserId] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -78,13 +79,13 @@ export function SignInScreen({ onCredentialLogin }: SignInScreenProps) {
 
         {/* Clean White Login Card: User ID, Password (Show/Hide), Login Button ONLY */}
         <div className="rounded-2xl bg-white border border-slate-200/90 shadow-[0_20px_50px_-20px_rgba(30,58,138,0.16)] p-6 sm:p-7">
-          {error && (
+          {(error || startupWarning) && (
             <div
               role="alert"
               className="mb-4 flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700 leading-relaxed"
             >
               <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-              <span>{error}</span>
+              <span>{error || startupWarning}</span>
             </div>
           )}
 

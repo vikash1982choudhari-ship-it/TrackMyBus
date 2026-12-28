@@ -3,21 +3,34 @@ import { doc, serverTimestamp, updateDoc, setDoc } from 'firebase/firestore';
 import {
   AlertOctagon,
   AlertTriangle,
+  BusFront,
   Check,
   Clock,
+  ExternalLink,
+  Fuel,
+  Gauge,
   LocateFixed,
+  MapPin,
+  Navigation,
+  Phone,
   Play,
+  QrCode,
   Radio,
   ShieldAlert,
   Smartphone,
   Square,
   Sun,
+  Users,
+  Video,
   Volume2,
   VolumeX,
   Wifi,
   WifiOff,
   Wrench,
 } from 'lucide-react';
+import { QrScannerPanel } from './QrScannerPanel.tsx';
+import { ConfirmModal, DashboardCard, EmptyState, StatusLabel } from './dashboard/DashboardPrimitives.tsx';
+import { RoleBottomNav, type BottomNavItem } from './dashboard/RoleBottomNav.tsx';
 import { db } from '../lib/firebase.ts';
 import { fetchConductorDelegations } from '../lib/authClient.ts';
 import {
@@ -88,6 +101,7 @@ interface DriverPortalProps {
   userName: string;
   schoolId?: string;
   schoolName?: string;
+  schoolPhone?: string;
   buses: Bus[];
   routes: Route[];
   stops: Stop[];
@@ -108,6 +122,18 @@ interface DriverPortalProps {
   lastSendError?: string | null;
   hasPendingFix?: boolean;
   onRetrySync?: () => Promise<void>;
+  mobilePreview?: boolean;
+  verifyAndRecordQrScan?: (params: {
+    tokenCode: string;
+    stage: 'morning_boarding' | 'school_arrival' | 'afternoon_boarding' | 'student_drop';
+    tripId: string;
+    busId: string;
+    stopId: string;
+    source: 'qr_camera' | 'manual_token';
+    scannedByRole: 'conductor' | 'school_staff' | 'admin';
+    scannedByName: string;
+    note?: string;
+  }) => Promise<{ ok: boolean; status?: string; message?: string; studentName?: string }>;
   sendGpsUpdate: (pkt: SendGpsPayload) => void;
   reportDriverState?: (
     busId: string,
@@ -153,6 +179,7 @@ export function DriverPortal({
   userName,
   schoolId,
   schoolName,
+  schoolPhone,
   buses,
   routes,
   stops,
@@ -173,6 +200,8 @@ export function DriverPortal({
   lastSendError = null,
   hasPendingFix = false,
   onRetrySync,
+  mobilePreview = false,
+  verifyAndRecordQrScan,
   sendGpsUpdate,
   reportDriverState,
   broadcastEvent,
@@ -194,7 +223,11 @@ export function DriverPortal({
   const [busy, setBusy] = useState(false);
   const [voiceEnabled, setVoiceEnabled] = useState<boolean>(() => getStoredVoicePreference());
   const [endTripModalOpen, setEndTripModalOpen] = useState(false);
+  const [sosModalOpen, setSosModalOpen] = useState(false);
   const [busEmptyConfirmed, setBusEmptyConfirmed] = useState(false);
+  const [driverTab, setDriverTab] = useState<'trip' | 'map' | 'students' | 'safety'>('trip');
+  const [qrStatusMsg, setQrStatusMsg] = useState('');
+  const [qrBusy, setQrBusy] = useState(false);
   const [nativeStatus, setNativeStatus] = useState<NativeServiceStatus>({
     pluginAvailable: false,
     active: false,
@@ -856,8 +889,74 @@ export function DriverPortal({
     ? 'Server Connected (HTTP)'
     : 'Connecting to Server...';
 
+  const nextStop = orderedStops[stopIdx] || null;
+  const nextStopDistMeters =
+    nextStop && typeof currentLat === 'number' && typeof currentLng === 'number'
+      ? distanceMeters(currentLat, currentLng, nextStop.lat, nextStop.lng)
+      : null;
+  const currentSpeedKmh = lastRealFix?.speedKmh ?? livePkt?.speedKmh ?? bus.lastSpeedKmh ?? null;
+  const nextStopEtaMin =
+    nextStopDistMeters !== null ? estimateEtaMinutes(nextStopDistMeters, currentSpeedKmh ?? 0) : null;
+  const navUrl =
+    nextStop && Number.isFinite(nextStop.lat) && Number.isFinite(nextStop.lng)
+      ? `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(`${nextStop.lat},${nextStop.lng}`)}`
+      : null;
+  const driverBoardStage: 'morning_boarding' | 'afternoon_boarding' =
+    activeTrip.shift === 'afternoon' ? 'afternoon_boarding' : 'morning_boarding';
+  const boardedStudentIds = new Set(
+    tripAttendance
+      .filter((a) => a.stage === driverBoardStage && a.status !== 'missing')
+      .map((a) => a.studentId)
+  );
+  const tripStateLabel =
+    !isOnline
+      ? { label: 'OFFLINE', tone: 'red' as const }
+      : activeTrip.status === 'delayed'
+      ? { label: 'DELAYED', tone: 'red' as const }
+      : activeTrip.status === 'breakdown'
+      ? { label: 'BREAKDOWN', tone: 'red' as const }
+      : activeTrip.status === 'completed'
+      ? { label: 'COMPLETED', tone: 'navy' as const }
+      : activeTrip.status === 'in_progress'
+      ? { label: 'IN PROGRESS · ON TIME', tone: 'green' as const }
+      : { label: 'SCHEDULED', tone: 'amber' as const };
+  const driverNavItems: BottomNavItem[] = [
+    { id: 'trip', label: 'Trip', icon: Play },
+    { id: 'map', label: 'Map', icon: MapPin },
+    { id: 'students', label: 'Students', icon: Users },
+    { id: 'safety', label: 'Safety', icon: ShieldAlert },
+  ];
+
+  const handleDelegatedQrScan = async (tokenCode: string, source: 'qr_camera' | 'manual_token') => {
+    if (!verifyAndRecordQrScan || !activeDelegation || !nextStop) return;
+    setQrBusy(true);
+    setQrStatusMsg('');
+    try {
+      const res = await verifyAndRecordQrScan({
+        tokenCode,
+        stage: driverBoardStage,
+        stopId: nextStop.id,
+        tripId: activeTrip.id,
+        busId: bus.id,
+        source,
+        scannedByRole: 'conductor',
+        scannedByName: driver?.fullName || userName,
+        note: `Delegated driver QR scan (${activeDelegation.id})`,
+      });
+      setQrStatusMsg(
+        res.ok
+          ? `Verified: ${res.studentName || tokenCode} (${driverBoardStage.replace('_', ' ')})`
+          : res.message || 'QR verification failed.'
+      );
+    } catch (err) {
+      setQrStatusMsg(err instanceof Error ? err.message : 'Unable to verify QR token.');
+    } finally {
+      setQrBusy(false);
+    }
+  };
+
   return (
-    <div className="space-y-5">
+    <div className="space-y-5 pb-20 lg:pb-6">
       {/* Top Assignment & Trip Control Bar */}
       <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
         <div>
@@ -1168,7 +1267,146 @@ export function DriverPortal({
         )}
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+      {/* Quick Action Strip: Next Stop ETA, Navigate, Call Control Room, SOS */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="bg-white border border-slate-200 rounded-2xl p-4">
+          <div className="text-xs font-medium text-slate-500">Trip Status</div>
+          <div className="mt-1.5">
+            <StatusLabel label={tripStateLabel.label} tone={tripStateLabel.tone} liveDot={activeTrip.status === 'in_progress'} />
+          </div>
+          <div className="mt-1 text-[11px] text-slate-500 tabular-nums">
+            {bus.busNumber} · {activeTrip.shift} shift
+          </div>
+        </div>
+        <div className="bg-white border border-slate-200 rounded-2xl p-4">
+          <div className="text-xs font-medium text-slate-500">Next Stop ETA</div>
+          <div className="mt-1 font-display text-lg font-bold text-slate-900 tabular-nums truncate">
+            {nextStop ? (nextStopEtaMin !== null ? `~${nextStopEtaMin} min` : 'Calculating') : 'No stops'}
+          </div>
+          <div className="mt-0.5 text-[11px] text-slate-500 truncate">
+            {nextStop
+              ? `${nextStop.name}${nextStopDistMeters !== null ? ` · ${formatDistance(nextStopDistMeters)}` : ''}`
+              : 'Route stops not configured'}
+          </div>
+        </div>
+        <div className="bg-white border border-slate-200 rounded-2xl p-4">
+          <div className="text-xs font-medium text-slate-500">Boarding Count</div>
+          <div className="mt-1 font-display text-2xl font-bold text-slate-900 tabular-nums">
+            {rosterSafetySummary.boardedCount}/{rosterSafetySummary.totalAssigned}
+          </div>
+          <div className="mt-0.5 text-[11px] text-slate-500">
+            {rosterSafetySummary.droppedCount} dropped · {rosterSafetySummary.unresolvedStudents.length} onboard
+          </div>
+        </div>
+        <div className="bg-white border border-slate-200 rounded-2xl p-4 flex flex-col justify-between gap-2">
+          <div className="text-xs font-medium text-slate-500">Field Actions</div>
+          <div className="flex flex-wrap gap-2">
+            {navUrl ? (
+              <a
+                href={navUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#0F172A] text-amber-400 text-[11px] font-semibold hover:bg-slate-800 whitespace-nowrap"
+              >
+                <Navigation className="w-3.5 h-3.5" />
+                Navigate
+                <ExternalLink className="w-3 h-3" />
+              </a>
+            ) : (
+              <span className="text-[11px] text-slate-400">No stop coords</span>
+            )}
+            {schoolPhone ? (
+              <a
+                href={`tel:${schoolPhone}`}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 text-slate-800 text-[11px] font-semibold hover:bg-slate-50 whitespace-nowrap"
+              >
+                <Phone className="w-3.5 h-3.5" />
+                Control Room
+              </a>
+            ) : (
+              <span className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-dashed border-slate-200 text-slate-400 text-[11px]">
+                <Phone className="w-3 h-3" />
+                No phone set
+              </span>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Driver & Bus Info + Vehicle Diagnostics (honest telemetry only) */}
+      <div className={`grid grid-cols-1 lg:grid-cols-2 gap-5 ${driverTab !== 'trip' ? 'hidden lg:grid' : ''}`}>
+        <DashboardCard
+          title="Driver & Bus Info"
+          subtitle="Verified school transport assignment"
+          action={<BusFront className="w-4 h-4 text-amber-600" />}
+        >
+          <div className="grid grid-cols-2 gap-3 text-xs">
+            <div className="py-2 border-b border-slate-100">
+              <div className="text-slate-500">Driver</div>
+              <div className="font-semibold text-slate-900 mt-0.5 truncate">{driver?.fullName || userName}</div>
+            </div>
+            <div className="py-2 border-b border-slate-100">
+              <div className="text-slate-500">Bus Number</div>
+              <div className="font-mono font-semibold text-slate-900 mt-0.5">{bus.busNumber}</div>
+            </div>
+            <div className="py-2 border-b border-slate-100">
+              <div className="text-slate-500">Registration</div>
+              <div className="font-mono text-slate-800 mt-0.5">{bus.registrationNo}</div>
+            </div>
+            <div className="py-2 border-b border-slate-100">
+              <div className="text-slate-500">Capacity</div>
+              <div className="font-mono text-slate-800 mt-0.5 tabular-nums">{bus.capacity} seats</div>
+            </div>
+            <div className="py-2">
+              <div className="text-slate-500">License No</div>
+              <div className="font-mono text-slate-800 mt-0.5">{driver?.licenseNo || 'Not recorded'}</div>
+            </div>
+            <div className="py-2">
+              <div className="text-slate-500">Phone</div>
+              <div className="font-mono text-slate-800 mt-0.5">{driver?.phone || 'Not recorded'}</div>
+            </div>
+          </div>
+        </DashboardCard>
+
+        <DashboardCard
+          title="Vehicle Diagnostics"
+          subtitle="Speed synced from live GPS; hardware sensors require vehicle IoT API"
+          action={<Gauge className="w-4 h-4 text-slate-500" />}
+        >
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs">
+            <div className="rounded-xl bg-slate-50 border border-slate-200 p-3">
+              <div className="text-slate-500">Live Speed</div>
+              <div className="mt-1 font-mono font-bold text-slate-900 tabular-nums">
+                {currentSpeedKmh !== null ? `${currentSpeedKmh} km/h` : '—'}
+              </div>
+              <div className="text-[10px] text-slate-500 mt-0.5">GPS derived</div>
+            </div>
+            <div className="rounded-xl bg-slate-50 border border-dashed border-slate-200 p-3">
+              <div className="flex items-center gap-1 text-slate-500"><Fuel className="w-3 h-3" />Fuel</div>
+              <div className="mt-1 font-semibold text-slate-500">No sensor</div>
+            </div>
+            <div className="rounded-xl bg-slate-50 border border-dashed border-slate-200 p-3">
+              <div className="flex items-center gap-1 text-slate-500"><Video className="w-3 h-3" />CCTV</div>
+              <div className="mt-1 font-semibold text-slate-500">Not connected</div>
+            </div>
+            <div className="rounded-xl bg-slate-50 border border-dashed border-slate-200 p-3">
+              <div className="text-slate-500">Seatbelts</div>
+              <div className="mt-1 font-semibold text-slate-500">No sensor</div>
+            </div>
+            <div className="rounded-xl bg-slate-50 border border-dashed border-slate-200 p-3">
+              <div className="text-slate-500">Tire Pressure</div>
+              <div className="mt-1 font-semibold text-slate-500">No sensor</div>
+            </div>
+            <div className="rounded-xl bg-slate-50 border border-dashed border-slate-200 p-3">
+              <div className="text-slate-500">NFC Reader</div>
+              <div className="mt-1 font-semibold text-slate-500">Unavailable</div>
+            </div>
+          </div>
+        </DashboardCard>
+      </div>
+
+      {/* Live Map + Stops */}
+      <div className={`grid grid-cols-1 lg:grid-cols-12 gap-6 items-start ${driverTab !== 'map' && driverTab !== 'trip' ? 'hidden lg:grid' : ''}`}>
         {/* Live Map */}
         <div className="lg:col-span-7">
           <LiveBusMap
@@ -1193,7 +1431,7 @@ export function DriverPortal({
 
         {/* Upcoming Stops & Safety Controls */}
         <div className="lg:col-span-5 space-y-5">
-          <div className="bg-white border border-slate-200 rounded-xl p-5">
+          <div className="bg-white border border-slate-200 rounded-2xl p-5">
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-sm font-semibold text-slate-900">Assigned Route Stops</h3>
               <span className="text-[11px] font-medium text-slate-500">{orderedStops.length} stops</span>
@@ -1231,7 +1469,7 @@ export function DriverPortal({
               )}
             </div>
             <p className="mt-3 text-xs text-slate-500">
-              Safety rule: Driver app intentionally omits active driving QR scanning to keep full attention on the road.
+              Safety rule: Driver app only enables QR scanning when an authorized Principal temporarily delegates conductor duty.
             </p>
             {activeDelegation && (
               <div className="mt-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950">
@@ -1247,14 +1485,14 @@ export function DriverPortal({
           </div>
 
           {/* Emergency SOS & Delay Report */}
-          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+          <div className={`bg-white border border-slate-200 rounded-2xl p-5 space-y-4 ${driverTab === 'safety' ? 'block' : ''}`}>
             <h3 className="text-sm font-semibold text-slate-900">Safety &amp; Incident Reporting</h3>
             <div className="grid grid-cols-2 gap-3">
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => handleEmergency('sos')}
-                className="inline-flex items-center justify-center gap-2 px-4 py-3 text-xs font-semibold bg-red-600 text-white rounded-lg hover:bg-red-700 disabled:opacity-40 cursor-pointer min-h-[48px]"
+                onClick={() => setSosModalOpen(true)}
+                className="inline-flex items-center justify-center gap-2 px-4 py-3 text-xs font-semibold bg-red-600 text-white rounded-xl hover:bg-red-700 disabled:opacity-40 cursor-pointer min-h-[48px]"
               >
                 <AlertOctagon className="w-4 h-4" />
                 Emergency SOS
@@ -1263,7 +1501,7 @@ export function DriverPortal({
                 type="button"
                 disabled={busy}
                 onClick={() => handleEmergency('breakdown')}
-                className="inline-flex items-center justify-center gap-2 px-4 py-3 text-xs font-semibold bg-amber-600 text-white rounded-lg hover:bg-amber-700 disabled:opacity-40 cursor-pointer min-h-[48px]"
+                className="inline-flex items-center justify-center gap-2 px-4 py-3 text-xs font-semibold bg-amber-500 text-slate-950 rounded-xl hover:bg-amber-600 disabled:opacity-40 cursor-pointer min-h-[48px]"
               >
                 <Wrench className="w-4 h-4" />
                 Bus Breakdown
@@ -1304,6 +1542,122 @@ export function DriverPortal({
           </div>
         </div>
       </div>
+
+      {/* Student Roster & Delegated QR/NFC Boarding */}
+      <div className={`grid grid-cols-1 lg:grid-cols-12 gap-5 ${driverTab !== 'students' && driverTab !== 'trip' ? 'hidden lg:grid' : ''}`}>
+        <div className="lg:col-span-7">
+          <DashboardCard
+            title={`Bus Student Roster (${assignedRoster.length})`}
+            subtitle={`${rosterSafetySummary.boardedCount} boarded · ${rosterSafetySummary.droppedCount} ${activeTrip.shift === 'afternoon' ? 'dropped' : 'arrived at school'}`}
+          >
+            {assignedRoster.length === 0 ? (
+              <EmptyState
+                icon={<Users className="w-7 h-7" />}
+                title="No students assigned to this bus"
+                description="Once students are assigned to this bus in the school portal, their real boarding status will appear here."
+              />
+            ) : (
+              <div className="divide-y divide-slate-100 max-h-80 overflow-y-auto">
+                {assignedRoster.map((stu) => {
+                  const isBoarded = boardedStudentIds.has(stu.id);
+                  const stopName = stopMap.get(activeTrip.shift === 'afternoon' ? stu.dropStopId : stu.pickupStopId)?.name;
+                  return (
+                    <div key={stu.id} className="py-2.5 flex items-center justify-between gap-3 text-xs">
+                      <div className="min-w-0">
+                        <div className="font-semibold text-slate-900 truncate">{stu.fullName}</div>
+                        <div className="text-[11px] text-slate-500 truncate">
+                          Class {stu.grade}-{stu.section} · {stopName || 'Stop not assigned'}
+                        </div>
+                      </div>
+                      <StatusLabel label={isBoarded ? 'Boarded' : 'Pending'} tone={isBoarded ? 'green' : 'default'} />
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </DashboardCard>
+        </div>
+
+        <div className="lg:col-span-5">
+          <DashboardCard
+            title="QR / NFC Boarding"
+            subtitle={activeDelegation ? 'Delegated QR scan active (stop vehicle before scanning)' : 'Conductor handles QR scanning during trips'}
+            action={<QrCode className="w-4 h-4 text-amber-600" />}
+          >
+            {activeDelegation && verifyAndRecordQrScan ? (
+              <div className="space-y-3">
+                <QrScannerPanel
+                  onScanToken={(code, source) => void handleDelegatedQrScan(code, source)}
+                  disabled={qrBusy || !nextStop}
+                  label="Delegated Student QR Scan"
+                />
+                {qrStatusMsg && (
+                  <div className="text-xs rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-slate-800">
+                    {qrStatusMsg}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <EmptyState
+                icon={<QrCode className="w-6 h-6" />}
+                title="QR scanning requires delegation"
+                description="For road safety, drivers scan QR passes only when the Principal grants a temporary Conductor delegation. NFC tap hardware is not connected."
+              />
+            )}
+          </DashboardCard>
+        </div>
+      </div>
+
+      {/* Standalone Safety Card visible in mobile Safety tab */}
+      {driverTab === 'safety' && (
+        <div className="lg:hidden">
+          <DashboardCard title="Emergency Controls" subtitle="Requires confirmation before dispatching SOS">
+            <div className="grid grid-cols-1 gap-3">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setSosModalOpen(true)}
+                className="w-full inline-flex items-center justify-center gap-2 px-4 py-3.5 text-sm font-bold bg-red-600 text-white rounded-xl hover:bg-red-700 disabled:opacity-40 cursor-pointer min-h-[48px]"
+              >
+                <AlertOctagon className="w-5 h-5" />
+                Trigger Emergency SOS
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => handleEmergency('breakdown')}
+                className="w-full inline-flex items-center justify-center gap-2 px-4 py-3 text-xs font-semibold bg-amber-500 text-slate-950 rounded-xl hover:bg-amber-600 disabled:opacity-40 cursor-pointer min-h-[48px]"
+              >
+                <Wrench className="w-4 h-4" />
+                Report Bus Breakdown
+              </button>
+            </div>
+          </DashboardCard>
+        </div>
+      )}
+
+      {/* SOS Emergency Confirmation Modal */}
+      <ConfirmModal
+        open={sosModalOpen}
+        title="Confirm Emergency SOS Alert"
+        description={`This will immediately dispatch a CRITICAL SOS alert with your live GPS coordinates for ${bus.busNumber} to the Principal, Transport Manager, and linked parents.`}
+        confirmLabel="Dispatch SOS Now"
+        cancelLabel="Cancel"
+        tone="red"
+        busy={busy}
+        onCancel={() => setSosModalOpen(false)}
+        onConfirm={() => {
+          setSosModalOpen(false);
+          void handleEmergency('sos');
+        }}
+      />
+
+      <RoleBottomNav
+        items={driverNavItems}
+        activeId={driverTab}
+        onSelect={(id) => setDriverTab(id as typeof driverTab)}
+        mobilePreview={mobilePreview}
+      />
 
       {/* End Trip Bus Empty Safety Confirmation Modal */}
       {endTripModalOpen && (

@@ -27,10 +27,10 @@ jobs:
     name: Build Capacitor Android APK (com.trackmybus.app)
     runs-on: ubuntu-latest
     env:
-      VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
-      VITE_WS_BASE_URL: ${{ secrets.VITE_WS_BASE_URL }}
-      VITE_OTA_MANIFEST_URL: ${{ secrets.VITE_OTA_MANIFEST_URL }}
-      VITE_FCM_VAPID_KEY: ${{ secrets.VITE_FCM_VAPID_KEY }}
+      VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL || vars.VITE_API_BASE_URL }}
+      VITE_WS_BASE_URL: ${{ secrets.VITE_WS_BASE_URL || vars.VITE_WS_BASE_URL }}
+      VITE_OTA_MANIFEST_URL: ${{ secrets.VITE_OTA_MANIFEST_URL || vars.VITE_OTA_MANIFEST_URL }}
+      VITE_FCM_VAPID_KEY: ${{ secrets.VITE_FCM_VAPID_KEY || vars.VITE_FCM_VAPID_KEY }}
       VITE_OSM_TILE_URL: ${{ vars.VITE_OSM_TILE_URL || 'https://tile.openstreetmap.org/{z}/{x}/{y}.png' }}
       VITE_OSRM_BASE_URL: ${{ vars.VITE_OSRM_BASE_URL || 'https://router.project-osrm.org' }}
       VITE_APP_CHANNEL: ${{ inputs.release_channel || 'production' }}
@@ -99,24 +99,72 @@ jobs:
         run: npm run lint
 
       - name: Validate production backend URL for Android APK
+        id: backend_url
         run: |
-          if [ "${{ inputs.release_channel || 'production' }}" = "production" ]; then
-            if [ -z "${VITE_API_BASE_URL}" ]; then
-              echo "::error::VITE_API_BASE_URL secret is empty! An APK built without VITE_API_BASE_URL calls https://localhost/api and fails login."
-              exit 1
-            fi
-            if ! echo "${VITE_API_BASE_URL}" | grep -qE '^https://'; then
-              echo "::error::VITE_API_BASE_URL must start with https:// for Android APK builds (got: ${VITE_API_BASE_URL})."
-              exit 1
-            fi
-            if echo "${VITE_API_BASE_URL}" | grep -qiE '://(localhost|127\.0\.0\.1)'; then
-              echo "::error::VITE_API_BASE_URL must NOT point to localhost or 127.0.0.1 in Android APK builds."
-              exit 1
-            fi
-            echo "Verified VITE_API_BASE_URL is configured with HTTPS."
-          fi
+          node - <<'NODE'
+          const apiRaw = (process.env.VITE_API_BASE_URL || '').trim();
+          const wsRaw = (process.env.VITE_WS_BASE_URL || '').trim();
+
+          if (!apiRaw) {
+            console.error('::error::VITE_API_BASE_URL secret/variable is empty! Deploy the backend first (see render.yaml & DEPLOYMENT.md), then set VITE_API_BASE_URL in GitHub -> Settings -> Secrets and variables -> Actions (e.g. https://<your-backend>.onrender.com).');
+            process.exit(1);
+          }
+
+          if (/[<>]/.test(apiRaw)) {
+            console.error('::error::VITE_API_BASE_URL still contains placeholder angle brackets (<...>). Set your actual deployed HTTPS backend URL.');
+            process.exit(1);
+          }
+
+          let parsedApi;
+          try {
+            parsedApi = new URL(apiRaw);
+          } catch {
+            console.error('::error::VITE_API_BASE_URL is not a valid URL. Expected https://<your-backend-domain>.');
+            process.exit(1);
+          }
+
+          if (parsedApi.protocol !== 'https:') {
+            console.error('::error::VITE_API_BASE_URL must use https:// for Android APK builds (cleartext HTTP is disabled).');
+            process.exit(1);
+          }
+
+          const host = parsedApi.hostname.toLowerCase();
+          if (host === 'localhost' || host === '127.0.0.1' || host === '0.0.0.0' || host === '::1') {
+            console.error('::error::VITE_API_BASE_URL must NOT point to localhost/loopback in Android APK builds.');
+            process.exit(1);
+          }
+
+          if (wsRaw) {
+            if (/[<>]/.test(wsRaw)) {
+              console.error('::error::VITE_WS_BASE_URL contains placeholder angle brackets (<...>).');
+              process.exit(1);
+            }
+            let parsedWs;
+            try {
+              parsedWs = new URL(wsRaw);
+            } catch {
+              console.error('::error::VITE_WS_BASE_URL is not a valid WebSocket URL. Expected wss://<your-backend-domain>.');
+              process.exit(1);
+            }
+            if (parsedWs.protocol !== 'wss:') {
+              console.error('::error::VITE_WS_BASE_URL must use wss:// for Android APK builds.');
+              process.exit(1);
+            }
+          }
+
+          console.log('Verified VITE_API_BASE_URL is configured with a valid non-localhost HTTPS URL.');
+          NODE
+          echo "configured=true" >> "$GITHUB_OUTPUT"
 
       - name: Build production web assets
+        env:
+          VITE_API_BASE_URL: ${{ env.VITE_API_BASE_URL }}
+          VITE_WS_BASE_URL: ${{ env.VITE_WS_BASE_URL }}
+          VITE_OTA_MANIFEST_URL: ${{ env.VITE_OTA_MANIFEST_URL }}
+          VITE_FCM_VAPID_KEY: ${{ env.VITE_FCM_VAPID_KEY }}
+          VITE_OSM_TILE_URL: ${{ env.VITE_OSM_TILE_URL }}
+          VITE_OSRM_BASE_URL: ${{ env.VITE_OSRM_BASE_URL }}
+          VITE_APP_CHANNEL: ${{ env.VITE_APP_CHANNEL }}
         run: npm run build
 
       - name: Add/Sync Capacitor Android platform
@@ -137,11 +185,32 @@ jobs:
               rm -f android/app/google-services.json
               exit 1
             fi
-            if ! node -e "JSON.parse(require('fs').readFileSync('android/app/google-services.json','utf8'))"; then
-              echo "::error::Decoded android/app/google-services.json is not valid JSON."
-              rm -f android/app/google-services.json
-              exit 1
-            fi
+            node - <<'NODE'
+          const fs = require('node:fs');
+          let gs;
+          try {
+            gs = JSON.parse(fs.readFileSync('android/app/google-services.json', 'utf8'));
+          } catch {
+            console.error('::error::Decoded android/app/google-services.json is not valid JSON.');
+            process.exit(1);
+          }
+          const gsProjectId = gs?.project_info?.project_id || '';
+          if (fs.existsSync('firebase-applet-config.json')) {
+            const fb = JSON.parse(fs.readFileSync('firebase-applet-config.json', 'utf8'));
+            if (fb.projectId && gsProjectId && fb.projectId !== gsProjectId) {
+              console.error(`::error::Firebase project mismatch: google-services.json has project_id="${gsProjectId}" but firebase-applet-config.json has projectId="${fb.projectId}".`);
+              process.exit(1);
+            }
+          }
+          const pkgNames = (Array.isArray(gs?.client) ? gs.client : [])
+            .map((c) => c?.client_info?.android_client_info?.package_name)
+            .filter(Boolean);
+          if (!pkgNames.includes('com.trackmybus.app')) {
+            console.error(`::error::google-services.json does not contain an Android client for package "com.trackmybus.app" (found: ${pkgNames.join(', ') || 'none'}).`);
+            process.exit(1);
+          }
+          console.log(`Verified google-services.json for project "${gsProjectId}" and package "com.trackmybus.app".`);
+          NODE
             echo "fcm_native=true" >> "$GITHUB_OUTPUT"
             echo "Decoded android/app/google-services.json — native Firebase Messaging will be wired."
           else
@@ -382,6 +451,7 @@ jobs:
           APK_RELEASE_OUTCOME: ${{ steps.apk_release.outcome }}
           SIGN_STATUS: ${{ steps.gradle.outputs.sign_status }}
           SIG_VERIFIED: ${{ steps.gradle.outputs.signature_verified }}
+          BACKEND_URL_OK: ${{ steps.backend_url.outputs.configured }}
           NATIVE_GPS_VERIFIED: ${{ steps.native_gps.outputs.verified }}
           FCM_NATIVE: ${{ steps.fcm.outputs.fcm_native }}
           ZIP_FILE: ${{ steps.gradle.outputs.zip_file }}
@@ -402,6 +472,11 @@ jobs:
             echo "| Version Code | \`${{ steps.ver.outputs.version_code || 'n/a' }}\` |"
             echo "| APK File | \`${APK_FILE:-not built}\` |"
             echo "| ZIP File | \`${ZIP_FILE:-not built}\` (${ZIP_SIZE:-n/a}) |"
+            if [ "$BACKEND_URL_OK" = "true" ]; then
+              echo "| Backend URL (\`VITE_API_BASE_URL\`) | ✅ valid non-localhost HTTPS |"
+            else
+              echo "| Backend URL (\`VITE_API_BASE_URL\`) | ❌ missing or invalid (build blocked) |"
+            fi
             if [ "$NATIVE_GPS_VERIFIED" = "true" ]; then
               echo "| Native Foreground GPS | ✅ verified in manifest & MainActivity |"
             else

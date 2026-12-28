@@ -414,9 +414,22 @@ async function startServer() {
     }
   }
 
+  function normalizeOrigin(origin: string): string {
+    const trimmed = origin.trim().replace(/\/+$/, '');
+    try {
+      const u = new URL(trimmed);
+      if (u.protocol === 'capacitor:' || u.protocol === 'ionic:') {
+        return `${u.protocol}//${u.hostname.toLowerCase()}`;
+      }
+      return u.origin.toLowerCase();
+    } catch {
+      return trimmed.toLowerCase();
+    }
+  }
+
   function isOriginAllowed(origin: string | undefined): boolean {
     if (!origin) return true; // same-origin, server-to-server, curl, or mobile native
-    const normalized = origin.replace(/\/+$/, '');
+    const normalized = normalizeOrigin(origin);
     if (DEFAULT_ALLOWED_ORIGINS.has(normalized)) return true;
     // Allow exact preview subdomains of Cloudflare Pages when explicitly opted in via env
     const pagesSuffix = (process.env.CORS_ALLOWED_PAGES_HOST || '').trim().toLowerCase();
@@ -445,6 +458,7 @@ async function startServer() {
       res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-Requested-With');
+      res.setHeader('Access-Control-Expose-Headers', 'Retry-After');
     }
     if (req.method === 'OPTIONS') {
       res.status(204).end();

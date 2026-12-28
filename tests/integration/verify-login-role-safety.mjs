@@ -174,7 +174,7 @@ try {
     };
     await assert.rejects(
       () => loginWithCredentials('u1', 'pass'),
-      /Unable to reach TrackMyBus backend server/i
+      /Unable to reach TrackMyBus backend/i
     );
   });
 

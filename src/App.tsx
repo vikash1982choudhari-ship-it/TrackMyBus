@@ -13,10 +13,12 @@ import {
   LayoutDashboard,
   LogOut,
   Menu,
+  Monitor,
   Navigation,
   QrCode,
   Settings,
   ShieldCheck,
+  Smartphone,
   UserCog,
   Users,
   X,
@@ -34,7 +36,7 @@ import {
 import { useSchoolData } from './hooks/useSchoolData.ts';
 import { useLiveSocket } from './hooks/useLiveSocket.ts';
 import { BRAND } from './config/brand.ts';
-import { apiUrl } from './config/runtime.ts';
+import { apiUrl, getApiConfigError, getApiCredentialsMode, getApiDiagnosticTarget } from './config/runtime.ts';
 import {
   checkForSelfHostedOtaUpdate,
   markOtaBundleReady,
@@ -48,17 +50,26 @@ import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { SignInScreen } from './components/SignInScreen.tsx';
 import { ChangePasswordModal } from './components/ChangePasswordModal.tsx';
 import { UserAccountsView } from './components/UserAccountsView.tsx';
-import { AdminDashboard } from './components/AdminDashboard.tsx';
 import { AdminManagement } from './components/AdminManagement.tsx';
 import { DriverPortal } from './components/DriverPortal.tsx';
 import { ConductorPortal } from './components/ConductorPortal.tsx';
 import { ParentPortal } from './components/ParentPortal.tsx';
 import { TeacherPortal } from './components/TeacherPortal.tsx';
+import { TransportManagerDashboard } from './components/dashboards/TransportManagerDashboard.tsx';
+import { PrincipalDashboard } from './components/dashboards/PrincipalDashboard.tsx';
+import { SchoolOwnerDashboard } from './components/dashboards/SchoolOwnerDashboard.tsx';
+import { OfflineStatusBanner } from './components/dashboard/DashboardPrimitives.tsx';
+import {
+  canSwitchToView,
+  getAuthorizedSwitchViews,
+  isManagementRole,
+  type DashboardPortalView,
+} from './components/dashboard/roleAccess.ts';
 import { ArchitectureView } from './components/ArchitectureView.tsx';
 import { MapSettingsView } from './components/MapSettingsView.tsx';
 import { SuperAdminPortal } from './components/SuperAdminPortal.tsx';
 
-type PortalView = 'admin' | 'teacher' | 'driver' | 'conductor' | 'school_staff' | 'parent';
+type PortalView = DashboardPortalView;
 type SplashPhase = 'loading' | 'error' | 'exiting' | 'hidden';
 
 function isHiddenSuperAdminRoute(): boolean {
@@ -89,8 +100,8 @@ const ROLE_LABELS: Record<AppAuthRole, string> = {
   super_admin: 'Platform Owner',
   school_owner: 'School Owner',
   principal: 'Principal',
-  admin: 'Administrator',
-  teacher: 'Teacher',
+  admin: 'Transport Manager',
+  teacher: 'Class Teacher',
   driver: 'Driver',
   conductor: 'Conductor',
   school_staff: 'School Staff',
@@ -108,6 +119,7 @@ function AppInner() {
   const [splashPhase, setSplashPhase] = useState<SplashPhase>('loading');
   const [splashStatus, setSplashStatus] = useState('Initializing live tracking services...');
   const [initError, setInitError] = useState<string | null>(null);
+  const [startupWarning, setStartupWarning] = useState<string | null>(null);
   const [initAttempt, setInitAttempt] = useState(0);
 
   const [onSuperRoute, setOnSuperRoute] = useState<boolean>(() => isHiddenSuperAdminRoute());
@@ -116,6 +128,7 @@ function AppInner() {
   const [showAboutModal, setShowAboutModal] = useState(false);
   const [showChangePassword, setShowChangePassword] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [mobilePreview, setMobilePreview] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [otaStatus, setOtaStatus] = useState<OtaUpdateStatus>({ kind: 'idle' });
 
@@ -147,6 +160,7 @@ function AppInner() {
     mountedAtRef.current = Date.now();
     setSplashPhase('loading');
     setInitError(null);
+    setStartupWarning(null);
     setSplashStatus(
       isReplay ? 'Launching TrackMyBus...' : 'Restoring secure session...'
     );
@@ -160,41 +174,85 @@ function AppInner() {
     const timeoutId = window.setTimeout(() => {
       if (!settled) {
         settled = true;
-        setInitError('Startup timed out while connecting to TrackMyBus services.');
-        setSplashPhase('error');
+        setStartupWarning(
+          `Backend server (${getApiDiagnosticTarget()}) is taking longer than expected to respond. You can try logging in once it wakes up.`
+        );
+        setAuthReady(true);
+        setSplashPhase('exiting');
       }
     }, INIT_TIMEOUT_MS);
 
     try {
-      const healthCheck = (async () => {
-        const res = await fetch(apiUrl('/api/health'), { cache: 'no-store' });
-        if (!res.ok) {
-          throw new Error(`Service health check returned HTTP ${res.status}.`);
+      const apiConfigError = getApiConfigError();
+      const healthCheck = (async (): Promise<string | null> => {
+        if (apiConfigError) return apiConfigError;
+        const hcCtrl = new AbortController();
+        const hcTimer = window.setTimeout(() => hcCtrl.abort(), 5000);
+        try {
+          const res = await fetch(apiUrl('/api/health'), {
+            cache: 'no-store',
+            credentials: getApiCredentialsMode(),
+            signal: hcCtrl.signal,
+          });
+          if (!res.ok) {
+            return `Backend health check returned HTTP ${res.status} (${getApiDiagnosticTarget()}).`;
+          }
+          const ct = (res.headers.get('content-type') || '').toLowerCase();
+          if (!ct.includes('application/json')) {
+            return `Backend (${getApiDiagnosticTarget()}) returned non-JSON HTML. Verify VITE_API_BASE_URL for this Android APK build.`;
+          }
+          return null;
+        } catch (err) {
+          if (err instanceof Error && err.name === 'AbortError') {
+            return `Backend server (${getApiDiagnosticTarget()}) is still starting up. Please wait a moment and try logging in.`;
+          }
+          return `Unable to reach backend (${getApiDiagnosticTarget()}). Check your internet connection and HTTPS backend URL.`;
+        } finally {
+          window.clearTimeout(hcTimer);
         }
       })();
 
-      const fbAuthPromise = new Promise<User | null>((resolve, reject) => {
+      const fbAuthPromise = new Promise<User | null>((resolve) => {
+        let fbSettled = false;
+        const fbTimer = window.setTimeout(() => {
+          if (!fbSettled) {
+            fbSettled = true;
+            resolve(null);
+          }
+        }, 4000);
         try {
           const unsub = onAuthStateChanged(
             auth,
             (nextUser) => {
               setFirebaseUser(nextUser);
-              resolve(nextUser);
+              if (!fbSettled) {
+                fbSettled = true;
+                window.clearTimeout(fbTimer);
+                resolve(nextUser);
+              }
             },
-            (err) => {
-              reject(err);
+            () => {
+              if (!fbSettled) {
+                fbSettled = true;
+                window.clearTimeout(fbTimer);
+                resolve(null);
+              }
             }
           );
           authUnsubRef.current = unsub;
-        } catch (err) {
-          reject(err);
+        } catch {
+          if (!fbSettled) {
+            fbSettled = true;
+            window.clearTimeout(fbTimer);
+            resolve(null);
+          }
         }
       });
 
-      const [, restoredBackendUser] = await Promise.all([
+      const [, restoredBackendUser, healthWarning] = await Promise.all([
         fbAuthPromise,
-        isReplay ? Promise.resolve(backendUser) : restoreSession(),
-        isReplay ? Promise.resolve() : healthCheck,
+        isReplay || apiConfigError ? Promise.resolve(isReplay ? backendUser : null) : restoreSession(),
+        isReplay ? Promise.resolve(null) : healthCheck,
         isReplay ? Promise.resolve() : testConnection(),
       ]);
 
@@ -204,6 +262,9 @@ function AppInner() {
 
       if (!isReplay) {
         setBackendUser(restoredBackendUser);
+      }
+      if (healthWarning) {
+        setStartupWarning(healthWarning);
       }
       setAuthReady(true);
 
@@ -248,10 +309,13 @@ function AppInner() {
     : data.roleReady && isAllowedAuthRole(data.role)
     ? data.role
     : null;
-  const isAdminSession =
-    effectiveRole === 'admin' ||
-    effectiveRole === 'principal' ||
-    effectiveRole === 'school_owner';
+  const isAdminSession = isManagementRole(effectiveRole);
+  const authorizedSwitchViews = useMemo(
+    () => getAuthorizedSwitchViews(effectiveRole),
+    [effectiveRole]
+  );
+  const isDashboardPortal =
+    portal === 'school_owner' || portal === 'principal' || portal === 'admin';
 
   // Prevent URL tampering: non-super-admin users can never remain on /super-admin routes
   useEffect(() => {
@@ -270,17 +334,9 @@ function AppInner() {
   // Route automatically to the authenticated role dashboard
   useEffect(() => {
     if (!authReady || !isAuthenticated || !effectiveRole || effectiveRole === 'super_admin') return;
-    setPortal(
-      effectiveRole === 'principal' || effectiveRole === 'school_owner'
-        ? 'admin'
-        : effectiveRole
-    );
+    setPortal(effectiveRole);
     setShowAboutModal(false);
-    if (
-      effectiveRole === 'admin' ||
-      effectiveRole === 'principal' ||
-      effectiveRole === 'school_owner'
-    ) {
+    if (isManagementRole(effectiveRole)) {
       setAdminSection((prev) => prev || 'dashboard');
     }
   }, [authReady, isAuthenticated, effectiveRole]);
@@ -452,11 +508,7 @@ function AppInner() {
     }
     setBackendUser(user);
     if (user.role !== 'super_admin') {
-      setPortal(
-        user.role === 'principal' || user.role === 'school_owner'
-          ? 'admin'
-          : user.role
-      );
+      setPortal(user.role);
       setAdminSection('dashboard');
     }
     setShowAboutModal(false);
@@ -527,6 +579,7 @@ function AppInner() {
         <SignInScreen
           onCredentialLogin={handleCredentialLogin}
           onReplaySplash={handleReplaySplash}
+          startupWarning={startupWarning}
         />
       </>
     );
@@ -637,20 +690,20 @@ function AppInner() {
         />
       )}
 
-      {/* Sidebar (Desktop) */}
-      <aside className="hidden lg:flex lg:flex-col lg:w-64 bg-white border-r border-slate-200 shrink-0">
-        <div className="h-16 px-4 flex items-center border-b border-slate-200">
+      {/* Sidebar (Desktop) — Dark Navy Locked Design System */}
+      <aside className="hidden lg:flex lg:flex-col lg:w-64 bg-[#0F172A] text-white border-r border-slate-800 shrink-0">
+        <div className="h-16 px-4 flex items-center border-b border-slate-800">
           <TrackMyBusLogo
             size={36}
             withWordmark
             showTagline
-            wordmarkClassName="text-base"
+            wordmarkClassName="text-base text-white"
           />
         </div>
 
         {/* Navigation Links */}
         <nav className="flex-1 p-3 space-y-0.5 overflow-y-auto">
-          {portal === 'admin' && isAdminSession ? (
+          {isDashboardPortal && isAdminSession ? (
             ADMIN_NAV.map((item) => {
               const Icon = item.icon;
               const active = adminSection === item.id && !showAboutModal;
@@ -664,8 +717,8 @@ function AppInner() {
                   }}
                   className={`w-full flex items-center gap-2.5 px-3 py-2 text-sm font-medium rounded-lg transition-colors cursor-pointer ${
                     active
-                      ? 'bg-[#1D4ED8] text-white'
-                      : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                      ? 'bg-amber-400 text-slate-950 font-semibold'
+                      : 'text-slate-300 hover:bg-white/10 hover:text-white'
                   }`}
                 >
                   <Icon className="w-4 h-4 shrink-0" />
@@ -674,15 +727,15 @@ function AppInner() {
               );
             })
           ) : (
-            <div className="px-3 py-2 text-xs text-slate-600 space-y-3 leading-relaxed">
-              <div className="font-semibold text-slate-900 flex items-center gap-1.5">
-                {portal === 'teacher' && <BookOpen className="w-4 h-4 text-violet-700" />}
-                {portal === 'driver' && <Navigation className="w-4 h-4 text-amber-600" />}
-                {portal === 'conductor' && <QrCode className="w-4 h-4 text-emerald-700" />}
-                {portal === 'school_staff' && <ShieldCheck className="w-4 h-4 text-emerald-700" />}
-                {portal === 'parent' && <Users className="w-4 h-4 text-[#1D4ED8]" />}
+            <div className="px-3 py-2 text-xs text-slate-300 space-y-3 leading-relaxed">
+              <div className="font-semibold text-white flex items-center gap-1.5">
+                {portal === 'teacher' && <BookOpen className="w-4 h-4 text-amber-400" />}
+                {portal === 'driver' && <Navigation className="w-4 h-4 text-amber-400" />}
+                {portal === 'conductor' && <QrCode className="w-4 h-4 text-emerald-400" />}
+                {portal === 'school_staff' && <ShieldCheck className="w-4 h-4 text-emerald-400" />}
+                {portal === 'parent' && <Users className="w-4 h-4 text-amber-400" />}
                 {portal === 'teacher'
-                  ? 'Teacher Live View'
+                  ? 'Class Teacher View'
                   : portal === 'driver'
                   ? 'Driver Mobile View'
                   : portal === 'conductor'
@@ -691,27 +744,27 @@ function AppInner() {
                   ? 'Gate Arrival View'
                   : 'Parent Live View'}
               </div>
-              <p className="text-slate-500">
+              <p className="text-slate-400">
                 {portal === 'parent'
                   ? 'Strictly scoped to your linked children and their assigned bus.'
-                  : 'Mobile-friendly touch layout ready for field devices.'}
+                  : 'Mobile-first touch layout ready for field devices.'}
               </p>
               {backendUser && (
                 <button
                   type="button"
                   onClick={() => setShowChangePassword(true)}
-                  className="w-full flex items-center gap-2 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  className="w-full flex items-center gap-2 px-3 py-2 text-xs font-medium rounded-lg border border-slate-700 text-slate-200 hover:bg-white/10 cursor-pointer"
                 >
-                  <KeyRound className="w-3.5 h-3.5 text-[#1D4ED8]" />
+                  <KeyRound className="w-3.5 h-3.5 text-amber-400" />
                   Change Password
                 </button>
               )}
               <button
                 type="button"
                 onClick={() => setShowAboutModal(true)}
-                className="w-full flex items-center gap-2 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50 cursor-pointer"
+                className="w-full flex items-center gap-2 px-3 py-2 text-xs font-medium rounded-lg border border-slate-700 text-slate-200 hover:bg-white/10 cursor-pointer"
               >
-                <Info className="w-3.5 h-3.5 text-[#1D4ED8]" />
+                <Info className="w-3.5 h-3.5 text-amber-400" />
                 About {BRAND.name}
               </button>
             </div>
@@ -719,18 +772,18 @@ function AppInner() {
         </nav>
 
         {/* Account footer */}
-        <div className="p-4 border-t border-slate-200 space-y-2.5">
+        <div className="p-4 border-t border-slate-800 space-y-2.5">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2.5 min-w-0">
               <img
                 src={firebaseUser?.photoURL || AVATAR_IMG}
                 alt={effectiveName}
                 referrerPolicy="no-referrer"
-                className="w-8 h-8 rounded-full object-cover border border-slate-200 shrink-0"
+                className="w-8 h-8 rounded-full object-cover border border-slate-700 shrink-0"
               />
               <div className="min-w-0">
-                <div className="text-xs font-semibold text-slate-900 truncate">{effectiveName}</div>
-                <div className="text-[11px] text-slate-500 truncate">
+                <div className="text-xs font-semibold text-white truncate">{effectiveName}</div>
+                <div className="text-[11px] text-slate-400 truncate">
                   {effectiveSubtitle}
                   {effectiveAuthUser ? ` · ${effectiveAuthUser.userId}` : ''}
                 </div>
@@ -739,7 +792,7 @@ function AppInner() {
             <button
               type="button"
               onClick={handleSecureLogout}
-              className="p-2 text-slate-500 hover:text-red-600 rounded-lg hover:bg-red-50 cursor-pointer shrink-0"
+              className="p-2 text-slate-400 hover:text-red-400 rounded-lg hover:bg-white/10 cursor-pointer shrink-0"
               aria-label="Logout"
               title="Logout"
             >
@@ -750,9 +803,9 @@ function AppInner() {
             <button
               type="button"
               onClick={() => setShowChangePassword(true)}
-              className="w-full flex items-center justify-center gap-1.5 px-3 py-1.5 text-[11px] font-medium text-slate-600 bg-slate-50 border border-slate-200 rounded-lg hover:bg-slate-100 cursor-pointer"
+              className="w-full flex items-center justify-center gap-1.5 px-3 py-1.5 text-[11px] font-medium text-slate-200 bg-white/5 border border-slate-700 rounded-lg hover:bg-white/10 cursor-pointer"
             >
-              <KeyRound className="w-3 h-3" />
+              <KeyRound className="w-3 h-3 text-amber-400" />
               Change Password
             </button>
           )}
@@ -761,13 +814,13 @@ function AppInner() {
 
       {/* Main Content */}
       <div className="flex-1 min-w-0 flex flex-col">
-        {/* Clean Branded Header */}
-        <header className="h-16 bg-white border-b border-slate-200 px-4 lg:px-8 flex items-center justify-between gap-4 sticky top-0 z-30">
+        {/* Clean Branded Dark Navy Header */}
+        <header className="h-16 bg-[#0F172A] text-white border-b border-slate-800 px-4 lg:px-8 flex items-center justify-between gap-3 sticky top-0 z-30">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setMobileMenuOpen((v) => !v)}
-              className="lg:hidden p-2 text-slate-700 rounded-lg hover:bg-slate-100 cursor-pointer"
+              className="lg:hidden p-2 text-slate-200 rounded-lg hover:bg-white/10 cursor-pointer"
               aria-label="Toggle menu"
             >
               {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
@@ -775,25 +828,59 @@ function AppInner() {
             <div className="lg:hidden shrink-0">
               <TrackMyBusLogo size={32} />
             </div>
-            <span className="font-display text-base font-semibold text-slate-900 truncate">
+            <span className="font-display text-base font-semibold text-white truncate">
               {showAboutModal
                 ? `About ${BRAND.name}`
-                : portal === 'admin'
-                ? ADMIN_NAV.find((n) => n.id === adminSection)?.label || 'Overview'
-                : portal === 'teacher'
-                ? `${BRAND.name} Teacher`
-                : portal === 'driver'
-                ? `${BRAND.name} Driver`
-                : portal === 'conductor'
-                ? `${BRAND.name} Conductor`
-                : portal === 'school_staff'
-                ? `${BRAND.name} Gate Staff`
-                : `${BRAND.name} Parent`}
+                : isDashboardPortal
+                ? adminSection === 'dashboard'
+                  ? ROLE_LABELS[portal]
+                  : ADMIN_NAV.find((n) => n.id === adminSection)?.label || 'Overview'
+                : ROLE_LABELS[portal]}
             </span>
           </div>
 
           <div className="flex items-center gap-2 text-xs shrink-0">
-            <span className="hidden sm:inline font-medium text-slate-600">
+            {/* Authorized-Only Top Role Switcher (never rendered for unauthorized roles) */}
+            {authorizedSwitchViews.length > 0 && (
+              <select
+                aria-label="Switch authorized dashboard view"
+                value={portal}
+                onChange={(e) => {
+                  const next = e.target.value as PortalView;
+                  if (!canSwitchToView(effectiveRole, next)) return;
+                  setPortal(next);
+                  setShowAboutModal(false);
+                  if (next === 'school_owner' || next === 'principal' || next === 'admin') {
+                    setAdminSection('dashboard');
+                  }
+                }}
+                className="px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-slate-800 border border-slate-700 text-amber-400 focus:outline-none focus:ring-2 focus:ring-amber-400 cursor-pointer max-w-[165px]"
+              >
+                {authorizedSwitchViews.map((opt) => (
+                  <option key={opt.id} value={opt.id} className="bg-[#0F172A] text-white">
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            {/* Desktop Mobile-Frame Preview Toggle */}
+            <button
+              type="button"
+              onClick={() => setMobilePreview((v) => !v)}
+              aria-label={mobilePreview ? 'Switch to full desktop view' : 'Switch to mobile preview frame'}
+              title={mobilePreview ? 'Desktop view' : 'Mobile preview'}
+              className={`hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                mobilePreview
+                  ? 'bg-amber-400 border-amber-400 text-slate-950'
+                  : 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700'
+              }`}
+            >
+              {mobilePreview ? <Monitor className="w-3.5 h-3.5" /> : <Smartphone className="w-3.5 h-3.5" />}
+              <span>{mobilePreview ? 'Desktop' : 'Mobile'}</span>
+            </button>
+
+            <span className="hidden xl:inline font-medium text-slate-300 truncate max-w-[200px]">
               {effectiveAuthUser?.schoolName
                 ? `${effectiveAuthUser.schoolName}${effectiveAuthUser.schoolCode ? ` (${effectiveAuthUser.schoolCode})` : ''}`
                 : data.school?.name || BRAND.tagline}
@@ -804,7 +891,7 @@ function AppInner() {
                 onClick={() => setShowChangePassword(true)}
                 aria-label="Change Password"
                 title="Change Password"
-                className="p-2 text-slate-500 hover:text-[#1D4ED8] hover:bg-blue-50 rounded-lg transition-colors cursor-pointer"
+                className="p-2 text-slate-300 hover:text-amber-400 hover:bg-white/10 rounded-lg transition-colors cursor-pointer"
               >
                 <KeyRound className="w-4 h-4" />
               </button>
@@ -812,7 +899,7 @@ function AppInner() {
             <button
               type="button"
               onClick={() => {
-                if (portal === 'admin' && isAdminSession) {
+                if (isDashboardPortal && isAdminSession) {
                   setAdminSection('about');
                   setShowAboutModal(false);
                 } else {
@@ -821,14 +908,14 @@ function AppInner() {
               }}
               aria-label={`About ${BRAND.name}`}
               title={`About ${BRAND.name}`}
-              className="p-2 text-slate-500 hover:text-[#1D4ED8] hover:bg-blue-50 rounded-lg transition-colors cursor-pointer"
+              className="p-2 text-slate-300 hover:text-amber-400 hover:bg-white/10 rounded-lg transition-colors cursor-pointer"
             >
               <Info className="w-4 h-4" />
             </button>
             <button
               type="button"
               onClick={handleSecureLogout}
-              className="lg:hidden px-3 py-1.5 text-xs font-medium text-slate-700 border border-slate-200 rounded-lg cursor-pointer hover:bg-slate-50"
+              className="lg:hidden px-3 py-1.5 text-xs font-medium text-amber-400 border border-slate-700 rounded-lg cursor-pointer hover:bg-white/10"
             >
               Logout
             </button>
@@ -842,7 +929,7 @@ function AppInner() {
               <TrackMyBusLogo size={34} withWordmark showTagline />
               <span className="text-[11px] font-medium text-slate-500">{effectiveSubtitle}</span>
             </div>
-            {portal === 'admin' && isAdminSession ? (
+            {isDashboardPortal && isAdminSession ? (
               <div className="grid grid-cols-2 gap-1.5">
                 {ADMIN_NAV.map((item) => (
                   <button
@@ -855,7 +942,7 @@ function AppInner() {
                     }}
                     className={`text-left px-3 py-2 text-xs font-medium rounded-lg ${
                       adminSection === item.id && !showAboutModal
-                        ? 'bg-[#1D4ED8] text-white'
+                        ? 'bg-[#0F172A] text-amber-400'
                         : 'bg-slate-50 text-slate-700'
                     }`}
                   >
@@ -894,17 +981,25 @@ function AppInner() {
 
         {/* Toast Notification */}
         {toast && (
-          <div className="mx-4 lg:mx-8 mt-4 bg-slate-900 text-white text-xs rounded-xl px-4 py-3 flex items-center justify-between gap-3">
+          <div className="mx-4 lg:mx-8 mt-4 bg-[#0F172A] text-white text-xs rounded-xl px-4 py-3 flex items-center justify-between gap-3">
             <span>{toast}</span>
             <button
               type="button"
               onClick={() => setToast(null)}
-              className="text-slate-300 hover:text-white cursor-pointer"
+              className="text-amber-400 hover:text-amber-300 font-semibold cursor-pointer"
             >
               Dismiss
             </button>
           </div>
         )}
+
+        <div className="mx-4 lg:mx-8 mt-4">
+          <OfflineStatusBanner
+            isOnline={socket.isOnline}
+            reconnecting={socket.serverSyncState === 'retrying'}
+            onRetry={socket.refreshLiveState}
+          />
+        </div>
 
         {firebaseUser && data.dataError && (
           <div className="mx-4 lg:mx-8 mt-4 bg-red-50 border border-red-200 text-red-800 text-xs rounded-xl px-4 py-3">
@@ -914,7 +1009,13 @@ function AppInner() {
 
         <UpdateNoticeBanner status={otaStatus} />
 
-        <main className="flex-1 p-4 lg:p-8 max-w-[1440px] w-full mx-auto">
+        <main
+          className={`flex-1 w-full mx-auto transition-all ${
+            mobilePreview
+              ? 'max-w-[430px] my-6 px-3 py-4 rounded-[28px] border-4 border-[#0F172A] bg-slate-50 shadow-2xl overflow-hidden'
+              : 'p-4 lg:p-8 max-w-[1440px]'
+          }`}
+        >
           {showAboutModal ? (
             <AboutView
               onBack={() => setShowAboutModal(false)}
@@ -923,35 +1024,86 @@ function AppInner() {
           ) : firebaseUser && data.loading ? (
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
               {[1, 2, 3, 4].map((i) => (
-                <div key={i} className="h-24 bg-white border border-slate-200 rounded-xl animate-pulse" />
+                <div key={i} className="h-24 bg-white border border-slate-200 rounded-2xl animate-pulse" />
               ))}
             </div>
-          ) : portal === 'admin' && isAdminSession ? (
+          ) : isDashboardPortal && isAdminSession ? (
             adminSection === 'dashboard' ? (
-              <AdminDashboard
-                roleLabel={
-                  effectiveRole === 'school_owner'
-                    ? 'School Owner'
-                    : effectiveRole === 'principal'
-                    ? 'Principal'
-                    : 'School Admin'
-                }
-                schoolName={effectiveAuthUser?.schoolName || data.school?.name}
-                students={data.students}
-                parents={data.parents}
-                buses={data.buses}
-                drivers={data.drivers}
-                conductors={data.conductors}
-                routes={data.routes}
-                stops={data.stops}
-                trips={data.trips}
-                attendance={data.attendance}
-                alerts={data.alerts}
-                livePackets={socket.liveBuses}
-                settings={data.settings}
-                onNavigateSection={setAdminSection}
-                onUpdateAlert={data.updateAlertStatus}
-              />
+              portal === 'school_owner' && canSwitchToView(effectiveRole, 'school_owner') ? (
+                <SchoolOwnerDashboard
+                  schoolName={effectiveAuthUser?.schoolName || data.school?.name}
+                  students={data.students}
+                  buses={data.buses}
+                  routes={data.routes}
+                  stops={data.stops}
+                  trips={data.trips}
+                  alerts={data.alerts}
+                  livePackets={socket.liveBuses}
+                  settings={data.settings}
+                  mobilePreview={mobilePreview}
+                  onNavigateSection={setAdminSection}
+                  onSendBroadcast={async (title, message, audience) => {
+                    await data.createNotification({
+                      type: 'admin_broadcast',
+                      title,
+                      message,
+                      audience,
+                    });
+                    socket.broadcastEvent({ type: 'notification:new', title, message });
+                  }}
+                />
+              ) : portal === 'principal' && canSwitchToView(effectiveRole, 'principal') ? (
+                <PrincipalDashboard
+                  schoolName={effectiveAuthUser?.schoolName || data.school?.name}
+                  students={data.students}
+                  buses={data.buses}
+                  routes={data.routes}
+                  stops={data.stops}
+                  trips={data.trips}
+                  attendance={data.attendance}
+                  alerts={data.alerts}
+                  livePackets={socket.liveBuses}
+                  settings={data.settings}
+                  mobilePreview={mobilePreview}
+                  onNavigateSection={setAdminSection}
+                  onUpdateAlert={data.updateAlertStatus}
+                  onSendBroadcast={async (title, message, audience) => {
+                    await data.createNotification({
+                      type: 'admin_broadcast',
+                      title,
+                      message,
+                      audience,
+                    });
+                    socket.broadcastEvent({ type: 'notification:new', title, message });
+                  }}
+                />
+              ) : (
+                <TransportManagerDashboard
+                  schoolName={effectiveAuthUser?.schoolName || data.school?.name}
+                  students={data.students}
+                  buses={data.buses}
+                  drivers={data.drivers}
+                  routes={data.routes}
+                  stops={data.stops}
+                  trips={data.trips}
+                  attendance={data.attendance}
+                  alerts={data.alerts}
+                  livePackets={socket.liveBuses}
+                  settings={data.settings}
+                  mobilePreview={mobilePreview}
+                  onNavigateSection={setAdminSection}
+                  onUpdateAlert={data.updateAlertStatus}
+                  onSendBroadcast={async (title, message, audience) => {
+                    await data.createNotification({
+                      type: 'admin_broadcast',
+                      title,
+                      message,
+                      audience,
+                    });
+                    socket.broadcastEvent({ type: 'notification:new', title, message });
+                  }}
+                />
+              )
             ) : adminSection === 'accounts' ? (
               <UserAccountsView
                 currentUserId={effectiveAuthUser?.userId || null}
@@ -1028,7 +1180,7 @@ function AppInner() {
                 onSaveSettings={data.saveMapSettings}
               />
             )
-          ) : portal === 'teacher' && (isAdminSession || effectiveRole === 'teacher') ? (
+          ) : portal === 'teacher' && canSwitchToView(effectiveRole, 'teacher') ? (
             <TeacherPortal
               school={data.school}
               teacherName={effectiveName}
@@ -1039,11 +1191,23 @@ function AppInner() {
               attendance={data.attendance}
               livePackets={socket.liveBuses}
               settings={data.settings}
+              mobilePreview={mobilePreview}
+              onRefresh={data.refreshReferenceData}
+              onNotifyTransport={async (title, message) => {
+                await data.createNotification({
+                  type: 'admin_broadcast',
+                  title,
+                  message,
+                  audience: 'admin',
+                });
+                socket.broadcastEvent({ type: 'notification:new', title, message });
+              }}
             />
-          ) : portal === 'driver' && (isAdminSession || effectiveRole === 'driver') ? (
+          ) : portal === 'driver' && canSwitchToView(effectiveRole, 'driver') ? (
             <DriverPortal
               schoolId={effectiveAuthUser?.schoolId}
               schoolName={effectiveAuthUser?.schoolName || data.school?.name}
+              schoolPhone={data.school?.phone}
               transportMode={socket.transportMode}
               serverSyncState={socket.serverSyncState}
               retryCount={socket.retryCount}
@@ -1055,6 +1219,8 @@ function AppInner() {
               lastSendError={socket.lastSendError}
               hasPendingFix={socket.hasPendingFix}
               onRetrySync={socket.retryQueuedSync}
+              mobilePreview={mobilePreview}
+              verifyAndRecordQrScan={data.verifyAndRecordQrScan}
               userUid={effectiveUid}
               userName={effectiveName}
               buses={scopedBuses}
@@ -1111,6 +1277,16 @@ function AppInner() {
             />
           )}
         </main>
+
+        {/* Quiet Dark Navy Footer */}
+        <footer className="bg-[#0F172A] text-slate-400 border-t border-slate-800 px-4 lg:px-8 py-3 text-[11px] flex flex-wrap items-center justify-between gap-2">
+          <span>
+            <strong className="text-amber-400 font-semibold">{BRAND.name}</strong> · {BRAND.tagline}
+          </span>
+          <span className="truncate">
+            {effectiveAuthUser?.schoolName || data.school?.name || 'School Fleet Portal'} · {effectiveSubtitle}
+          </span>
+        </footer>
       </div>
     </div>
   );

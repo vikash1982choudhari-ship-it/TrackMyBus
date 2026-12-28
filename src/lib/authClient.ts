@@ -1,4 +1,9 @@
-import { apiUrl, getApiConfigError, getApiCredentialsMode } from '../config/runtime.ts';
+import {
+  apiUrl,
+  getApiConfigError,
+  getApiCredentialsMode,
+  getApiDiagnosticTarget,
+} from '../config/runtime.ts';
 
 export type AppAuthRole =
   | 'super_admin'
@@ -243,27 +248,48 @@ async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
   }
 
   let res: Response;
+  const isAuthCall =
+    path.startsWith('/api/auth/login') ||
+    path.startsWith('/api/super-admin/login') ||
+    path.startsWith('/api/auth/session');
+  const timeoutMs = isAuthCall ? 45000 : 20000;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer =
+    controller && typeof setTimeout === 'function'
+      ? setTimeout(() => controller.abort(), timeoutMs)
+      : null;
   try {
     res = await fetch(apiUrl(path), {
       ...init,
       headers,
       credentials: getApiCredentialsMode(),
       cache: 'no-store',
+      ...(controller ? { signal: controller.signal } : {}),
     });
-  } catch {
+  } catch (err) {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      throw new Error('No internet connection. Please check mobile data or Wi-Fi and try again.');
+    }
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error(
+        `Backend server (${getApiDiagnosticTarget()}) timed out after ${Math.round(timeoutMs / 1000)}s. If running on a free tier, wait a moment and try again.`
+      );
+    }
     throw new Error(
-      'Unable to reach TrackMyBus backend server. Please check your internet connection and backend URL.'
+      `Unable to reach TrackMyBus backend (${getApiDiagnosticTarget()}). Verify the HTTPS backend URL, CORS policy, and network connection.`
     );
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 
   const contentType = (res.headers.get('content-type') || '').toLowerCase();
   const isJson = contentType.includes('application/json');
   if (!isJson) {
     if (!res.ok) {
-      throw new Error(`Server error (${res.status}). Please try again later.`);
+      throw new Error(`Server error (${res.status}) from ${getApiDiagnosticTarget()}. Please try again later.`);
     }
     throw new Error(
-      'TrackMyBus backend returned an unexpected non-JSON response (HTML). This usually means VITE_API_BASE_URL is missing or pointing to the wrong server.'
+      `TrackMyBus backend (${getApiDiagnosticTarget()}) returned an unexpected non-JSON response (HTML). This usually means VITE_API_BASE_URL is missing, pointing to the wrong server, or redirecting to a login page.`
     );
   }
 

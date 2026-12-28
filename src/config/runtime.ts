@@ -76,11 +76,17 @@ export function isNativePlatform(): boolean {
 
 export function isApiBaseConfigured(): boolean {
   if (!isNativePlatform()) return true;
-  if (!API_BASE_URL) return false;
+  if (!API_BASE_URL || /[<>]/.test(API_BASE_URL)) return false;
   try {
     const parsed = new URL(API_BASE_URL);
+    if (parsed.protocol !== 'https:') return false;
     const host = parsed.hostname.toLowerCase();
-    return host !== 'localhost' && host !== '127.0.0.1';
+    return (
+      host !== 'localhost' &&
+      host !== '127.0.0.1' &&
+      host !== '0.0.0.0' &&
+      host !== '::1'
+    );
   } catch {
     return false;
   }
@@ -88,11 +94,33 @@ export function isApiBaseConfigured(): boolean {
 
 export function getApiConfigError(): string | null {
   if (!isApiBaseConfigured()) {
-    return 'Production backend URL (VITE_API_BASE_URL) is not configured for this Android APK build. Rebuild the APK with your live HTTPS backend URL.';
+    if (!API_BASE_URL) {
+      return 'Production backend URL (VITE_API_BASE_URL) is missing in this Android APK build. Rebuild the APK with your live HTTPS backend URL.';
+    }
+    if (!API_BASE_URL.toLowerCase().startsWith('https://')) {
+      return 'Android APK requires an https:// backend URL (cleartext HTTP is blocked). Rebuild the APK with your live HTTPS VITE_API_BASE_URL.';
+    }
+    return 'Production backend URL (VITE_API_BASE_URL) is invalid or points to localhost. Rebuild the APK with your live HTTPS backend URL.';
   }
   return null;
 }
 
+export function getApiDiagnosticTarget(): string {
+  if (!API_BASE_URL) {
+    return typeof window !== 'undefined' ? window.location.origin : 'relative /api';
+  }
+  try {
+    return new URL(API_BASE_URL).origin;
+  } catch {
+    return 'invalid backend URL';
+  }
+}
+
 export function getApiCredentialsMode(): RequestCredentials {
-  return isCrossOriginApi() ? 'include' : 'same-origin';
+  if (!isCrossOriginApi()) return 'same-origin';
+  // On Capacitor native Android/iOS WebViews, third-party cookies are blocked by default
+  // and credentialed CORS preflights can fail login. Native sessions authenticate via
+  // in-memory Authorization: Bearer tokens returned in the JSON login response.
+  if (isNativePlatform()) return 'omit';
+  return 'include';
 }
