@@ -80,7 +80,7 @@ jobs:
     if: needs.detect-changes.outputs.web_changed == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     env:
-      VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL || vars.VITE_API_BASE_URL || 'https://trackmybus-backend-vyko.onrender.com' }}
+      VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL || vars.VITE_API_BASE_URL || 'https://trackmybus-backend-vvko.onrender.com' }}
       VITE_WS_BASE_URL: ${{ secrets.VITE_WS_BASE_URL || vars.VITE_WS_BASE_URL }}
       VITE_OTA_MANIFEST_URL: ${{ secrets.VITE_OTA_MANIFEST_URL || vars.VITE_OTA_MANIFEST_URL }}
       VITE_OSM_TILE_URL: ${{ vars.VITE_OSM_TILE_URL || 'https://tile.openstreetmap.org/{z}/{x}/{y}.png' }}

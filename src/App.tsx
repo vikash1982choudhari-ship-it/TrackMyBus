@@ -187,7 +187,7 @@ function AppInner() {
       const healthCheck = (async (): Promise<string | null> => {
         if (apiConfigError) return apiConfigError;
         const hcCtrl = new AbortController();
-        const hcTimer = window.setTimeout(() => hcCtrl.abort(), 5000);
+        const hcTimer = window.setTimeout(() => hcCtrl.abort(), 12000);
         try {
           const res = await fetch(apiUrl('/api/health'), {
             cache: 'no-store',

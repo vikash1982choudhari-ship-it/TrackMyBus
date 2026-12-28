@@ -27,7 +27,7 @@ jobs:
     name: Build Capacitor Android APK (com.trackmybus.app)
     runs-on: ubuntu-latest
     env:
-      VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL || vars.VITE_API_BASE_URL || 'https://trackmybus-backend-vyko.onrender.com' }}
+      VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL || vars.VITE_API_BASE_URL || 'https://trackmybus-backend-vvko.onrender.com' }}
       VITE_WS_BASE_URL: ${{ secrets.VITE_WS_BASE_URL || vars.VITE_WS_BASE_URL }}
       VITE_OTA_MANIFEST_URL: ${{ secrets.VITE_OTA_MANIFEST_URL || vars.VITE_OTA_MANIFEST_URL }}
       VITE_FCM_VAPID_KEY: ${{ secrets.VITE_FCM_VAPID_KEY || vars.VITE_FCM_VAPID_KEY }}
@@ -154,6 +154,9 @@ jobs:
               host.includes('placeholder')
             ) {
               return 'placeholder or fake example domains are not allowed';
+            }
+            if (host === 'trackmybus-backend-vyko.onrender.com') {
+              return 'known dead typo hostname ("vyko" instead of "vvko"); update GitHub Actions Secret/Variable VITE_API_BASE_URL to https://trackmybus-backend-vvko.onrender.com';
             }
             return null;
           }
