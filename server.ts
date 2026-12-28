@@ -504,10 +504,14 @@ async function startServer() {
   app.use('/api', createWorkflowsRouter());
   app.use('/api', gpsRelayHub.router);
 
+  const distDir = path.resolve(__dirname, 'dist');
+  const indexHtmlPath = path.join(distDir, 'index.html');
+
   app.get('/api/health', (_req, res) => {
     res.json({
       status: 'ok',
       service: 'TrackMyBus Real-Time Server',
+      frontendBuildPresent: fs.existsSync(indexHtmlPath),
       activeBusesTracked: liveBusState.size,
       connectedClients: clients.size,
       googleMapsKeyConfigured: Boolean(getGoogleMapsKey()),
@@ -1305,8 +1309,6 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, 'dist');
-    const indexHtmlPath = path.join(distDir, 'index.html');
     if (fs.existsSync(indexHtmlPath)) {
       servingMode = 'static-spa';
       app.use(express.static(distDir));
@@ -1314,22 +1316,15 @@ async function startServer() {
         res.sendFile(indexHtmlPath);
       });
     } else {
-      servingMode = 'api-only';
-      // API-only production deployment (e.g., Render backend when frontend is hosted on Cloudflare Pages)
-      app.get('/', (_req, res) => {
-        res.status(200).json({
-          ok: true,
-          status: 'ok',
-          service: 'TrackMyBus Real-Time Server',
-          mode: 'api-only',
-          healthEndpoint: '/api/health',
-          timestamp: new Date().toISOString(),
-        });
-      });
+      servingMode = 'missing-frontend-build';
+      console.error(
+        `[Startup Error] Frontend build output is missing at "${indexHtmlPath}". Run "npm run build" before starting the server.`
+      );
+      // Do not hide a missing frontend build behind HTTP 200; API routes remain available above.
       app.get('*', (_req, res) => {
-        res.status(404).json({
+        res.status(503).json({
           ok: false,
-          error: 'Not found. This deployment serves API and WebSocket endpoints only.',
+          error: 'Frontend build output (dist/index.html) is missing. Run "npm run build" before starting the server.',
           healthEndpoint: '/api/health',
         });
       });
