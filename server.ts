@@ -1294,6 +1294,7 @@ async function startServer() {
     }
   });
 
+  let servingMode = 'vite-dev';
   if (!IS_PROD) {
     const vite = await createViteServer({
       server: {
@@ -1305,14 +1306,38 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
+    const indexHtmlPath = path.join(distDir, 'index.html');
+    if (fs.existsSync(indexHtmlPath)) {
+      servingMode = 'static-spa';
+      app.use(express.static(distDir));
+      app.get('*', (_req, res) => {
+        res.sendFile(indexHtmlPath);
+      });
+    } else {
+      servingMode = 'api-only';
+      // API-only production deployment (e.g., Render backend when frontend is hosted on Cloudflare Pages)
+      app.get('/', (_req, res) => {
+        res.status(200).json({
+          ok: true,
+          status: 'ok',
+          service: 'TrackMyBus Real-Time Server',
+          mode: 'api-only',
+          healthEndpoint: '/api/health',
+          timestamp: new Date().toISOString(),
+        });
+      });
+      app.get('*', (_req, res) => {
+        res.status(404).json({
+          ok: false,
+          error: 'Not found. This deployment serves API and WebSocket endpoints only.',
+          healthEndpoint: '/api/health',
+        });
+      });
+    }
   }
 
   server.listen(PORT, HOST, () => {
-    console.log(`TrackMyBus server running at http://${HOST}:${PORT}`);
+    console.log(`TrackMyBus server running at http://${HOST}:${PORT} (mode=${servingMode})`);
   });
 }
 

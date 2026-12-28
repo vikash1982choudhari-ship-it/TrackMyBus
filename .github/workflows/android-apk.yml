@@ -102,16 +102,69 @@ jobs:
         id: backend_url
         run: |
           node - <<'NODE'
+          const fs = require('node:fs');
           const apiRaw = (process.env.VITE_API_BASE_URL || '').trim();
           const wsRaw = (process.env.VITE_WS_BASE_URL || '').trim();
 
+          const HOW_TO_FIX =
+            'Configure VITE_API_BASE_URL in GitHub -> Repository Settings -> Secrets and variables -> Actions (either the "Secrets" tab or the "Variables" tab) with your real deployed HTTPS backend URL (for example, your live Render backend URL after deploying via render.yaml & DEPLOYMENT.md). Do NOT use localhost, AI Studio preview/dev URLs, or placeholder domains.';
+
+          function isBlockedHost(rawHost) {
+            const host = rawHost.toLowerCase().replace(/^\[|\]$/g, '');
+            if (!host || !host.includes('.')) {
+              return 'hostname must be a real public domain (no bare hostnames or localhost)';
+            }
+            if (
+              host === 'localhost' ||
+              host.endsWith('.localhost') ||
+              host.endsWith('.local') ||
+              host.endsWith('.invalid') ||
+              host.endsWith('.test') ||
+              host === '127.0.0.1' ||
+              host === '0.0.0.0' ||
+              host === '::1'
+            ) {
+              return 'localhost, loopback, and local-only hostnames are not allowed';
+            }
+            if (
+              /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host) ||
+              /^192\.168\.\d{1,3}\.\d{1,3}$/.test(host) ||
+              /^169\.254\.\d{1,3}\.\d{1,3}$/.test(host) ||
+              /^172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}$/.test(host)
+            ) {
+              return 'private or link-local IP addresses are not allowed';
+            }
+            if (
+              host === 'aistudio.google.com' ||
+              host.endsWith('.ai.studio') ||
+              ((host.startsWith('ais-dev-') || host.startsWith('ais-pre-')) && host.endsWith('.run.app'))
+            ) {
+              return 'AI Studio development/preview URLs cannot be used as the production Android APK backend';
+            }
+            if (
+              host === 'example.com' ||
+              host.endsWith('.example.com') ||
+              host === 'example.org' ||
+              host.endsWith('.example.org') ||
+              host === 'example.net' ||
+              host.endsWith('.example.net') ||
+              host.includes('your-backend') ||
+              host.includes('your-domain') ||
+              host.includes('yourdomain') ||
+              host.includes('placeholder')
+            ) {
+              return 'placeholder or fake example domains are not allowed';
+            }
+            return null;
+          }
+
           if (!apiRaw) {
-            console.error('::error::VITE_API_BASE_URL secret/variable is empty! Deploy the backend first (see render.yaml & DEPLOYMENT.md), then set VITE_API_BASE_URL in GitHub -> Settings -> Secrets and variables -> Actions (e.g. https://<your-backend>.onrender.com).');
+            console.error(`::error::VITE_API_BASE_URL secret/variable is empty! Android APK build stopped (Web/OTA success does NOT produce an APK). ${HOW_TO_FIX}`);
             process.exit(1);
           }
 
-          if (/[<>]/.test(apiRaw)) {
-            console.error('::error::VITE_API_BASE_URL still contains placeholder angle brackets (<...>). Set your actual deployed HTTPS backend URL.');
+          if (/[<>\s"']/.test(apiRaw)) {
+            console.error(`::error::VITE_API_BASE_URL contains invalid characters (angle brackets, quotes, or whitespace). ${HOW_TO_FIX}`);
             process.exit(1);
           }
 
@@ -119,40 +172,65 @@ jobs:
           try {
             parsedApi = new URL(apiRaw);
           } catch {
-            console.error('::error::VITE_API_BASE_URL is not a valid URL. Expected https://<your-backend-domain>.');
+            console.error(`::error::VITE_API_BASE_URL is not a valid URL. ${HOW_TO_FIX}`);
             process.exit(1);
           }
 
           if (parsedApi.protocol !== 'https:') {
-            console.error('::error::VITE_API_BASE_URL must use https:// for Android APK builds (cleartext HTTP is disabled).');
+            console.error(`::error::VITE_API_BASE_URL must use https:// for Android APK builds (cleartext HTTP is disabled). ${HOW_TO_FIX}`);
             process.exit(1);
           }
 
-          const host = parsedApi.hostname.toLowerCase();
-          if (host === 'localhost' || host === '127.0.0.1' || host === '0.0.0.0' || host === '::1') {
-            console.error('::error::VITE_API_BASE_URL must NOT point to localhost/loopback in Android APK builds.');
+          if (parsedApi.username || parsedApi.password) {
+            console.error('::error::VITE_API_BASE_URL must not contain embedded username/password credentials.');
             process.exit(1);
           }
+
+          const apiBlockReason = isBlockedHost(parsedApi.hostname);
+          if (apiBlockReason) {
+            console.error(`::error::Invalid VITE_API_BASE_URL: ${apiBlockReason}. ${HOW_TO_FIX}`);
+            process.exit(1);
+          }
+
+          const normalizedApi = apiRaw.replace(/\/+$/, '');
+          let normalizedWs = '';
 
           if (wsRaw) {
-            if (/[<>]/.test(wsRaw)) {
-              console.error('::error::VITE_WS_BASE_URL contains placeholder angle brackets (<...>).');
+            if (/[<>\s"']/.test(wsRaw)) {
+              console.error('::error::VITE_WS_BASE_URL contains invalid characters (angle brackets, quotes, or whitespace).');
               process.exit(1);
             }
             let parsedWs;
             try {
               parsedWs = new URL(wsRaw);
             } catch {
-              console.error('::error::VITE_WS_BASE_URL is not a valid WebSocket URL. Expected wss://<your-backend-domain>.');
+              console.error('::error::VITE_WS_BASE_URL is not a valid WebSocket URL. Expected wss://<your-production-backend-domain>.');
               process.exit(1);
             }
             if (parsedWs.protocol !== 'wss:') {
               console.error('::error::VITE_WS_BASE_URL must use wss:// for Android APK builds.');
               process.exit(1);
             }
+            if (parsedWs.username || parsedWs.password) {
+              console.error('::error::VITE_WS_BASE_URL must not contain embedded username/password credentials.');
+              process.exit(1);
+            }
+            const wsBlockReason = isBlockedHost(parsedWs.hostname);
+            if (wsBlockReason) {
+              console.error(`::error::Invalid VITE_WS_BASE_URL: ${wsBlockReason}.`);
+              process.exit(1);
+            }
+            normalizedWs = wsRaw.replace(/\/+$/, '');
           }
 
-          console.log('Verified VITE_API_BASE_URL is configured with a valid non-localhost HTTPS URL.');
+          if (process.env.GITHUB_ENV) {
+            fs.appendFileSync(process.env.GITHUB_ENV, `VITE_API_BASE_URL=${normalizedApi}\n`);
+            if (normalizedWs) {
+              fs.appendFileSync(process.env.GITHUB_ENV, `VITE_WS_BASE_URL=${normalizedWs}\n`);
+            }
+          }
+
+          console.log('Verified VITE_API_BASE_URL is a valid public HTTPS production backend URL (value hidden).');
           NODE
           echo "configured=true" >> "$GITHUB_OUTPUT"
 
@@ -473,9 +551,9 @@ jobs:
             echo "| APK File | \`${APK_FILE:-not built}\` |"
             echo "| ZIP File | \`${ZIP_FILE:-not built}\` (${ZIP_SIZE:-n/a}) |"
             if [ "$BACKEND_URL_OK" = "true" ]; then
-              echo "| Backend URL (\`VITE_API_BASE_URL\`) | ✅ valid non-localhost HTTPS |"
+              echo "| Backend URL (\`VITE_API_BASE_URL\`) | ✅ valid public HTTPS production URL |"
             else
-              echo "| Backend URL (\`VITE_API_BASE_URL\`) | ❌ missing or invalid (build blocked) |"
+              echo "| Backend URL (\`VITE_API_BASE_URL\`) | ❌ missing or invalid (APK build blocked — set in GitHub Actions Secrets or Variables; Web/OTA artifacts are NOT an APK) |"
             fi
             if [ "$NATIVE_GPS_VERIFIED" = "true" ]; then
               echo "| Native Foreground GPS | ✅ verified in manifest & MainActivity |"

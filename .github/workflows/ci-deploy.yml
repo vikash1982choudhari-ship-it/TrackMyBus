@@ -80,9 +80,9 @@ jobs:
     if: needs.detect-changes.outputs.web_changed == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     env:
-      VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL }}
-      VITE_WS_BASE_URL: ${{ secrets.VITE_WS_BASE_URL }}
-      VITE_OTA_MANIFEST_URL: ${{ secrets.VITE_OTA_MANIFEST_URL }}
+      VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL || vars.VITE_API_BASE_URL }}
+      VITE_WS_BASE_URL: ${{ secrets.VITE_WS_BASE_URL || vars.VITE_WS_BASE_URL }}
+      VITE_OTA_MANIFEST_URL: ${{ secrets.VITE_OTA_MANIFEST_URL || vars.VITE_OTA_MANIFEST_URL }}
       VITE_OSM_TILE_URL: ${{ vars.VITE_OSM_TILE_URL || 'https://tile.openstreetmap.org/{z}/{x}/{y}.png' }}
       VITE_OSRM_BASE_URL: ${{ vars.VITE_OSRM_BASE_URL || 'https://router.project-osrm.org' }}
       VITE_APP_CHANNEL: production
@@ -174,9 +174,9 @@ jobs:
         env:
           HAS_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN != '' && 'true' || 'false' }}
           HAS_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID != '' && 'true' || 'false' }}
-          HAS_API_URL: ${{ secrets.VITE_API_BASE_URL != '' && 'true' || 'false' }}
-          HAS_WS_URL: ${{ secrets.VITE_WS_BASE_URL != '' && 'true' || 'false' }}
-          HAS_OTA_URL: ${{ secrets.VITE_OTA_MANIFEST_URL != '' && 'true' || 'false' }}
+          HAS_API_URL: ${{ (secrets.VITE_API_BASE_URL || vars.VITE_API_BASE_URL) != '' && 'true' || 'false' }}
+          HAS_WS_URL: ${{ (secrets.VITE_WS_BASE_URL || vars.VITE_WS_BASE_URL) != '' && 'true' || 'false' }}
+          HAS_OTA_URL: ${{ (secrets.VITE_OTA_MANIFEST_URL || vars.VITE_OTA_MANIFEST_URL) != '' && 'true' || 'false' }}
         run: |
           MISSING=""
           [ "$HAS_TOKEN" != "true" ] && MISSING="${MISSING} CLOUDFLARE_API_TOKEN"
@@ -219,8 +219,9 @@ jobs:
             echo "- Cloudflare Pages Deploy: **SKIPPED** (add \`CLOUDFLARE_API_TOKEN\` and \`CLOUDFLARE_ACCOUNT_ID\` in GitHub Secrets)." >> "$GITHUB_STEP_SUMMARY"
           fi
           if [ -n "$MISSING_SECRETS" ]; then
-            echo "- Missing Recommended Secrets:\`${MISSING_SECRETS}\`" >> "$GITHUB_STEP_SUMMARY"
+            echo "- Missing Recommended Secrets/Variables:\`${MISSING_SECRETS}\`" >> "$GITHUB_STEP_SUMMARY"
           fi
+          echo "- Note: Web/OTA artifacts are independent from Android APK builds. Check the separate **Build Android APK** job for actual \`.apk\` output." >> "$GITHUB_STEP_SUMMARY"
 
   trigger-render-backend:
     name: Trigger Render Backend Deploy Hook (Optional)
