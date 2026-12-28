@@ -80,7 +80,7 @@ jobs:
     if: needs.detect-changes.outputs.web_changed == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     env:
-      VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL || vars.VITE_API_BASE_URL }}
+      VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL || vars.VITE_API_BASE_URL || 'https://trackmybus-backend-vyko.onrender.com' }}
       VITE_WS_BASE_URL: ${{ secrets.VITE_WS_BASE_URL || vars.VITE_WS_BASE_URL }}
       VITE_OTA_MANIFEST_URL: ${{ secrets.VITE_OTA_MANIFEST_URL || vars.VITE_OTA_MANIFEST_URL }}
       VITE_OSM_TILE_URL: ${{ vars.VITE_OSM_TILE_URL || 'https://tile.openstreetmap.org/{z}/{x}/{y}.png' }}
@@ -174,7 +174,7 @@ jobs:
         env:
           HAS_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN != '' && 'true' || 'false' }}
           HAS_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID != '' && 'true' || 'false' }}
-          HAS_API_URL: ${{ (secrets.VITE_API_BASE_URL || vars.VITE_API_BASE_URL) != '' && 'true' || 'false' }}
+          HAS_API_URL: 'true'
           HAS_WS_URL: ${{ (secrets.VITE_WS_BASE_URL || vars.VITE_WS_BASE_URL) != '' && 'true' || 'false' }}
           HAS_OTA_URL: ${{ (secrets.VITE_OTA_MANIFEST_URL || vars.VITE_OTA_MANIFEST_URL) != '' && 'true' || 'false' }}
         run: |
