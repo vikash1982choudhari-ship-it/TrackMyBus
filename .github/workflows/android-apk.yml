@@ -350,6 +350,23 @@ jobs:
             echo "::error::TrackMyBusLocationPlugin is NOT registered in $MAIN_ACTIVITY"
             exit 1
           fi
+          node - "$MAIN_ACTIVITY" <<'NODE'
+          const fs = require('node:fs');
+          const file = process.argv[2];
+          const src = fs.readFileSync(file, 'utf8');
+          const decls = src.match(/(?:public|protected|override\s+fun)\s+(?:void\s+)?onCreate\s*\(/g) || [];
+          if (decls.length !== 1) {
+            console.error(`::error::Expected exactly 1 onCreate declaration in ${file}, found ${decls.length}.`);
+            process.exit(1);
+          }
+          const pluginIdx = src.indexOf('registerPlugin(TrackMyBusLocationPlugin');
+          const superIdx = src.indexOf('super.onCreate(');
+          if (pluginIdx === -1 || superIdx === -1 || pluginIdx > superIdx) {
+            console.error(`::error::TrackMyBusLocationPlugin must be registered BEFORE super.onCreate(...) in ${file}.`);
+            process.exit(1);
+          }
+          console.log(`Verified single onCreate and plugin registration order in ${file}.`);
+          NODE
           for TOKEN in \
             "TrackMyBusLocationService" \
             "TrackMyBusBootReceiver" \
@@ -448,6 +465,19 @@ jobs:
                 exit 1
               fi
               SIGNATURE_VERIFIED="failed"
+            fi
+          fi
+
+          # Verify APK package ID is com.trackmybus.app via aapt2 when available in Android SDK
+          AAPT2_BIN=$(find "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}/build-tools" -name aapt2 -type f 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$AAPT2_BIN" ]; then
+            BADGING=$("$AAPT2_BIN" dump badging "$SRC_APK" 2>/dev/null || true)
+            if echo "$BADGING" | grep -q "package: name='com.trackmybus.app'"; then
+              echo "aapt2 package ID verification: PASS (com.trackmybus.app)"
+            else
+              echo "::error::APK package ID check failed! Expected com.trackmybus.app."
+              echo "$BADGING" | head -n 5 || true
+              exit 1
             fi
           fi
 

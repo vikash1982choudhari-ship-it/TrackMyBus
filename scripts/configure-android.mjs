@@ -106,53 +106,276 @@ if (fs.existsSync(nativeSrcDir)) {
   console.log(`Synced ${ktFiles.length} native Kotlin source files into ${nativeDestDir}.`);
 }
 
-// 1c. Register TrackMyBusLocationPlugin inside Capacitor MainActivity (Java or Kotlin, idempotent)
+// 1c. Register TrackMyBusLocationPlugin inside Capacitor MainActivity (Java or Kotlin, idempotent & deduplicates onCreate)
+function findMatchingBrace(source, openBraceIndex) {
+  let depth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+  for (let i = openBraceIndex; i < source.length; i += 1) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (inLineComment) {
+      if (ch === '\n') inLineComment = false;
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        inBlockComment = false;
+        i += 1;
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (ch === '\\') i += 1;
+      else if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '\\') i += 1;
+      else if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      inLineComment = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      inBlockComment = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+    if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function normalizeMainActivityJava(source) {
+  let text = source;
+  if (!/import\s+android\.os\.Bundle\s*;/.test(text)) {
+    text = text.replace(/(package\s+[^;]+;)/, `$1\n\nimport android.os.Bundle;`);
+  }
+
+  const onCreateRe =
+    /(?:[ \t]*@Override\s*\r?\n)?[ \t]*(?:(?:public|protected)\s+)?void\s+onCreate\s*\([^)]*\bBundle\b[^)]*\)\s*\{/g;
+  const blocks = [];
+  let match;
+  while ((match = onCreateRe.exec(text)) !== null) {
+    const openIdx = match.index + match[0].length - 1;
+    const closeIdx = findMatchingBrace(text, openIdx);
+    if (closeIdx === -1) break;
+    blocks.push({
+      start: match.index,
+      end: closeIdx + 1,
+      body: text.slice(openIdx + 1, closeIdx),
+    });
+    onCreateRe.lastIndex = closeIdx + 1;
+  }
+
+  const preSuper = [];
+  const postSuper = [];
+  let superCall = 'super.onCreate(savedInstanceState);';
+  let sawSuper = false;
+
+  const pushUnique = (target, line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    if (!target.includes(trimmed)) target.push(trimmed);
+  };
+
+  for (const blk of blocks) {
+    const rawLines = blk.body.split(/\r?\n/);
+    let seenSuperInBlock = false;
+    for (const rawLine of rawLines) {
+      const t = rawLine.trim();
+      if (!t) continue;
+      if (/^super\.onCreate\s*\([^)]*\)\s*;?$/.test(t)) {
+        if (!sawSuper) {
+          superCall = t.endsWith(';') ? t : `${t};`;
+          sawSuper = true;
+        }
+        seenSuperInBlock = true;
+        continue;
+      }
+      if (/^registerPlugin\s*\(/.test(t)) {
+        // Capacitor requires registerPlugin(...) BEFORE super.onCreate(...)
+        pushUnique(preSuper, t.endsWith(';') ? t : `${t};`);
+      } else if (!seenSuperInBlock) {
+        pushUnique(preSuper, t);
+      } else {
+        pushUnique(postSuper, t);
+      }
+    }
+  }
+
+  const pluginCall = 'registerPlugin(TrackMyBusLocationPlugin.class);';
+  if (!preSuper.some((l) => l.includes('TrackMyBusLocationPlugin'))) {
+    preSuper.unshift(pluginCall);
+  }
+
+  const mergedLines = [
+    '    @Override',
+    '    protected void onCreate(Bundle savedInstanceState) {',
+    ...preSuper.map((l) => `        ${l}`),
+    `        ${superCall}`,
+    ...postSuper.map((l) => `        ${l}`),
+    '    }',
+  ];
+  const mergedMethod = mergedLines.join('\n');
+
+  if (blocks.length > 0) {
+    // Remove all existing onCreate blocks (from last to first) and place the single merged method at the first slot
+    const firstStart = blocks[0].start;
+    let updated = text;
+    for (let i = blocks.length - 1; i >= 0; i -= 1) {
+      const b = blocks[i];
+      if (i === 0) {
+        updated = `${updated.slice(0, b.start)}${mergedMethod}${updated.slice(b.end)}`;
+      } else {
+        let removeEnd = b.end;
+        while (updated[removeEnd] === '\r' || updated[removeEnd] === '\n') removeEnd += 1;
+        updated = `${updated.slice(0, b.start)}${updated.slice(removeEnd)}`;
+      }
+    }
+    text = updated.slice(0, firstStart) + updated.slice(firstStart);
+  } else {
+    text = text.replace(
+      /(public\s+class\s+MainActivity\s+extends\s+BridgeActivity\s*\{)/,
+      `$1\n${mergedMethod}\n`
+    );
+  }
+
+  return { text, previousCount: blocks.length };
+}
+
+function normalizeMainActivityKotlin(source) {
+  let text = source;
+  if (!/import\s+android\.os\.Bundle\b/.test(text)) {
+    text = text.replace(/(package\s+[^\n]+)/, `$1\n\nimport android.os.Bundle`);
+  }
+
+  const onCreateRe =
+    /[ \t]*override\s+fun\s+onCreate\s*\([^)]*\bBundle\b[^)]*\)\s*\{/g;
+  const blocks = [];
+  let match;
+  while ((match = onCreateRe.exec(text)) !== null) {
+    const openIdx = match.index + match[0].length - 1;
+    const closeIdx = findMatchingBrace(text, openIdx);
+    if (closeIdx === -1) break;
+    blocks.push({
+      start: match.index,
+      end: closeIdx + 1,
+      body: text.slice(openIdx + 1, closeIdx),
+    });
+    onCreateRe.lastIndex = closeIdx + 1;
+  }
+
+  const preSuper = [];
+  const postSuper = [];
+  let superCall = 'super.onCreate(savedInstanceState)';
+  let sawSuper = false;
+  const pushUnique = (target, line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    if (!target.includes(trimmed)) target.push(trimmed);
+  };
+
+  for (const blk of blocks) {
+    let seenSuperInBlock = false;
+    for (const rawLine of blk.body.split(/\r?\n/)) {
+      const t = rawLine.trim();
+      if (!t) continue;
+      if (/^super\.onCreate\s*\([^)]*\)$/.test(t)) {
+        if (!sawSuper) {
+          superCall = t;
+          sawSuper = true;
+        }
+        seenSuperInBlock = true;
+        continue;
+      }
+      if (/^registerPlugin\s*\(/.test(t)) {
+        pushUnique(preSuper, t);
+      } else if (!seenSuperInBlock) {
+        pushUnique(preSuper, t);
+      } else {
+        pushUnique(postSuper, t);
+      }
+    }
+  }
+
+  const pluginCall = 'registerPlugin(TrackMyBusLocationPlugin::class.java)';
+  if (!preSuper.some((l) => l.includes('TrackMyBusLocationPlugin'))) {
+    preSuper.unshift(pluginCall);
+  }
+
+  const mergedMethod = [
+    '    override fun onCreate(savedInstanceState: Bundle?) {',
+    ...preSuper.map((l) => `        ${l}`),
+    `        ${superCall}`,
+    ...postSuper.map((l) => `        ${l}`),
+    '    }',
+  ].join('\n');
+
+  if (blocks.length > 0) {
+    let updated = text;
+    for (let i = blocks.length - 1; i >= 0; i -= 1) {
+      const b = blocks[i];
+      if (i === 0) {
+        updated = `${updated.slice(0, b.start)}${mergedMethod}${updated.slice(b.end)}`;
+      } else {
+        let removeEnd = b.end;
+        while (updated[removeEnd] === '\r' || updated[removeEnd] === '\n') removeEnd += 1;
+        updated = `${updated.slice(0, b.start)}${updated.slice(removeEnd)}`;
+      }
+    }
+    text = updated;
+  } else {
+    text = text.replace(
+      /(class\s+MainActivity\s*:\s*BridgeActivity\(\)\s*\{?)/,
+      (m) => (m.endsWith('{') ? `${m}\n${mergedMethod}\n` : `class MainActivity : BridgeActivity() {\n${mergedMethod}\n}`)
+    );
+  }
+
+  return { text, previousCount: blocks.length };
+}
+
 const mainJavaPath = path.join(nativeDestDir, 'MainActivity.java');
 const mainKtPath = path.join(nativeDestDir, 'MainActivity.kt');
 if (fs.existsSync(mainJavaPath)) {
-  let mainJava = fs.readFileSync(mainJavaPath, 'utf8');
-  if (!mainJava.includes('TrackMyBusLocationPlugin')) {
-    if (!mainJava.includes('import android.os.Bundle;')) {
-      mainJava = mainJava.replace(
-        /(package\s+[^;]+;)/,
-        `$1\n\nimport android.os.Bundle;`
-      );
-    }
-    if (/public\s+void\s+onCreate\s*\(\s*Bundle\s+\w+\s*\)\s*\{/.test(mainJava)) {
-      mainJava = mainJava.replace(
-        /(public\s+void\s+onCreate\s*\(\s*Bundle\s+\w+\s*\)\s*\{)/,
-        `$1\n        registerPlugin(TrackMyBusLocationPlugin.class);`
-      );
-    } else {
-      mainJava = mainJava.replace(
-        /(public\s+class\s+MainActivity\s+extends\s+BridgeActivity\s*\{)/,
-        `$1\n    @Override\n    public void onCreate(Bundle savedInstanceState) {\n        registerPlugin(TrackMyBusLocationPlugin.class);\n        super.onCreate(savedInstanceState);\n    }\n`
-      );
-    }
-    fs.writeFileSync(mainJavaPath, mainJava, 'utf8');
-    console.log('Registered TrackMyBusLocationPlugin in MainActivity.java.');
+  const original = fs.readFileSync(mainJavaPath, 'utf8');
+  const { text, previousCount } = normalizeMainActivityJava(original);
+  if (text !== original) {
+    fs.writeFileSync(mainJavaPath, text, 'utf8');
+  }
+  if (previousCount > 1) {
+    console.log(`Merged ${previousCount} duplicate onCreate(Bundle) methods into one in MainActivity.java and registered TrackMyBusLocationPlugin.`);
+  } else {
+    console.log('Verified single onCreate(Bundle) with TrackMyBusLocationPlugin registered before super.onCreate in MainActivity.java.');
   }
 } else if (fs.existsSync(mainKtPath)) {
-  let mainKt = fs.readFileSync(mainKtPath, 'utf8');
-  if (!mainKt.includes('TrackMyBusLocationPlugin')) {
-    if (!mainKt.includes('import android.os.Bundle')) {
-      mainKt = mainKt.replace(/(package\s+[^\n]+)/, `$1\n\nimport android.os.Bundle`);
-    }
-    if (/override\s+fun\s+onCreate\s*\(/.test(mainKt)) {
-      mainKt = mainKt.replace(
-        /(override\s+fun\s+onCreate\s*\([^)]*\)\s*\{)/,
-        `$1\n        registerPlugin(TrackMyBusLocationPlugin::class.java)`
-      );
-    } else {
-      mainKt = mainKt.replace(
-        /(class\s+MainActivity\s*:\s*BridgeActivity\(\)\s*\{?)/,
-        (m) => m.endsWith('{')
-          ? `${m}\n    override fun onCreate(savedInstanceState: Bundle?) {\n        registerPlugin(TrackMyBusLocationPlugin::class.java)\n        super.onCreate(savedInstanceState)\n    }\n`
-          : `class MainActivity : BridgeActivity() {\n    override fun onCreate(savedInstanceState: Bundle?) {\n        registerPlugin(TrackMyBusLocationPlugin::class.java)\n        super.onCreate(savedInstanceState)\n    }\n}`
-      );
-    }
-    fs.writeFileSync(mainKtPath, mainKt, 'utf8');
-    console.log('Registered TrackMyBusLocationPlugin in MainActivity.kt.');
+  const original = fs.readFileSync(mainKtPath, 'utf8');
+  const { text, previousCount } = normalizeMainActivityKotlin(original);
+  if (text !== original) {
+    fs.writeFileSync(mainKtPath, text, 'utf8');
+  }
+  if (previousCount > 1) {
+    console.log(`Merged ${previousCount} duplicate onCreate(Bundle?) methods into one in MainActivity.kt and registered TrackMyBusLocationPlugin.`);
+  } else {
+    console.log('Verified single onCreate(Bundle?) with TrackMyBusLocationPlugin registered before super.onCreate in MainActivity.kt.');
   }
 }
 
