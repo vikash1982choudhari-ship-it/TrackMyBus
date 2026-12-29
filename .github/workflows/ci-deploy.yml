@@ -120,6 +120,13 @@ jobs:
           echo "version_code=$VER_CODE" >> "$GITHUB_OUTPUT"
           echo "ota_tag=ota-v${VER_NAME}-${VER_CODE}" >> "$GITHUB_OUTPUT"
 
+      - name: Check backend URL for known dead typo hostname
+        run: |
+          if echo "${VITE_API_BASE_URL}" | grep -qi 'trackmybus-backend-vyko\.onrender\.com'; then
+            echo "::error::VITE_API_BASE_URL uses known dead typo hostname 'vyko'. Update GitHub Secret/Variable VITE_API_BASE_URL to https://trackmybus-backend-vvko.onrender.com"
+            exit 1
+          fi
+
       - name: TypeScript check (lint)
         run: npm run lint
 
@@ -195,16 +202,23 @@ jobs:
       - name: Deploy Live Website to Cloudflare Pages
         id: cf
         if: steps.cf_check.outputs.enabled == 'true'
+        continue-on-error: true
         uses: cloudflare/wrangler-action@v4
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           command: pages deploy dist --project-name=${{ vars.CLOUDFLARE_PAGES_PROJECT || 'trackmybus' }} --branch=main
 
+      - name: Warn if Cloudflare Pages project was not found
+        if: steps.cf.outcome == 'failure'
+        run: |
+          echo "::warning::Cloudflare Pages deployment failed (verify project '${{ vars.CLOUDFLARE_PAGES_PROJECT || 'trackmybus' }}' exists in your Cloudflare account and CLOUDFLARE_API_TOKEN has Pages:Edit scope). Web/OTA artifacts and Android APK builds are unaffected."
+
       - name: Deployment Summary
         if: always()
         env:
           CF_ENABLED: ${{ steps.cf_check.outputs.enabled }}
+          CF_OUTCOME: ${{ steps.cf.outcome }}
           CF_PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT || 'trackmybus' }}
           MISSING_SECRETS: ${{ steps.cf_check.outputs.missing }}
           OTA_OUTCOME: ${{ steps.ota_release.outcome }}
@@ -214,14 +228,14 @@ jobs:
           echo "- Version: \`${{ steps.ver.outputs.version_name || 'n/a' }}\` (Build \`${{ steps.ver.outputs.version_code || 'n/a' }}\`)" >> "$GITHUB_STEP_SUMMARY"
           echo "- OTA Release Tag: \`${{ steps.ver.outputs.ota_tag || 'n/a' }}\` (outcome: \`${OTA_OUTCOME:-skipped}\`)" >> "$GITHUB_STEP_SUMMARY"
           if [ "$CF_ENABLED" = "true" ]; then
-            echo "- Cloudflare Pages Deploy: Executed for project \`$CF_PROJECT\`" >> "$GITHUB_STEP_SUMMARY"
+            echo "- Cloudflare Pages Deploy: project \`$CF_PROJECT\` (outcome: \`${CF_OUTCOME:-unknown}\`)" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "- Cloudflare Pages Deploy: **SKIPPED** (add \`CLOUDFLARE_API_TOKEN\` and \`CLOUDFLARE_ACCOUNT_ID\` in GitHub Secrets)." >> "$GITHUB_STEP_SUMMARY"
           fi
           if [ -n "$MISSING_SECRETS" ]; then
             echo "- Missing Recommended Secrets/Variables:\`${MISSING_SECRETS}\`" >> "$GITHUB_STEP_SUMMARY"
           fi
-          echo "- Note: Web/OTA artifacts are independent from Android APK builds. Check the separate **Build Android APK** job for actual \`.apk\` output." >> "$GITHUB_STEP_SUMMARY"
+          echo "- Note: Web/OTA artifacts are completely independent from Android APK builds. A missing Cloudflare Pages project will never fail the Android APK build." >> "$GITHUB_STEP_SUMMARY"
 
   trigger-render-backend:
     name: Trigger Render Backend Deploy Hook (Optional)

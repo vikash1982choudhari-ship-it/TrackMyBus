@@ -49,6 +49,24 @@ export interface LiveGpsBusRecord {
   trail: GpsTrailPoint[];
 }
 
+export interface GpsStopEventRecord {
+  id: string;
+  schoolId: string;
+  busId: string;
+  tripId: string;
+  routeId?: string;
+  stopId?: string;
+  stopName?: string;
+  eventType: 'arrival' | 'departure' | 'route_deviation';
+  lat: number;
+  lng: number;
+  accuracyMeters: number | null;
+  deviationMeters?: number;
+  recordedAt: string;
+  serverReceivedAt: string;
+  recordedByUserId?: string;
+}
+
 interface SseSubscriber {
   res: Response;
   userId: string;
@@ -59,6 +77,7 @@ interface SseSubscriber {
 }
 
 const MAX_TRAIL_POINTS = 150;
+const MAX_STOP_EVENTS = 500;
 const WRITE_ALLOWED_ROLES = new Set(['driver', 'admin', 'principal', 'school_owner', 'super_admin']);
 
 const ID_SCHEMA = z
@@ -109,6 +128,21 @@ const gpsStopSchema = z.object({
     .default('stopped'),
 });
 
+const gpsStopEventSchema = z.object({
+  schoolId: ID_SCHEMA.optional(),
+  busId: ID_SCHEMA,
+  tripId: ID_SCHEMA,
+  routeId: ID_SCHEMA.optional(),
+  stopId: ID_SCHEMA.optional(),
+  stopName: z.string().trim().max(120).optional(),
+  eventType: z.enum(['arrival', 'departure', 'route_deviation']),
+  lat: z.number().finite().min(-90).max(90),
+  lng: z.number().finite().min(-180).max(180),
+  accuracyMeters: z.number().finite().min(0).max(50_000).nullable().optional(),
+  deviationMeters: z.number().finite().min(0).max(200_000).optional(),
+  recordedAt: z.string().max(64).optional(),
+});
+
 function stateKey(schoolId: string, busId: string): string {
   return `${schoolId}::${busId}`;
 }
@@ -116,6 +150,7 @@ function stateKey(schoolId: string, busId: string): string {
 export function createGpsRelayHub(onRecordUpdated?: (record: LiveGpsBusRecord) => void) {
   const router = Router();
   const records = new Map<string, LiveGpsBusRecord>();
+  const stopEvents: GpsStopEventRecord[] = [];
   const subscribers = new Set<SseSubscriber>();
 
   function getScopedRecords(schoolId: string | undefined, busIds?: Set<string>): LiveGpsBusRecord[] {
@@ -128,7 +163,7 @@ export function createGpsRelayHub(onRecordUpdated?: (record: LiveGpsBusRecord) =
     return out;
   }
 
-  function pushSse(eventName: string, rec: LiveGpsBusRecord) {
+  function pushSse(eventName: string, rec: { schoolId: string; busId: string }) {
     const payload = `event: ${eventName}\ndata: ${JSON.stringify(rec)}\n\n`;
     for (const sub of Array.from(subscribers)) {
       if (sub.role !== 'super_admin' && sub.schoolId !== rec.schoolId) continue;
@@ -342,6 +377,99 @@ export function createGpsRelayHub(onRecordUpdated?: (record: LiveGpsBusRecord) =
     onRecordUpdated?.(updated);
 
     res.json({ ok: true, record: updated, serverTime: nowIso });
+  });
+
+  // Record stop arrival, stop departure, or route deviation events (school-isolated)
+  router.post('/gps/stop-event', requireAuth, (req, res) => {
+    const caller = (req as AuthedRequest).authUser!;
+    if (!WRITE_ALLOWED_ROLES.has(caller.role)) {
+      res.status(403).json({
+        error: 'Only assigned drivers or school administrators can record stop or route events.',
+      });
+      return;
+    }
+    const parsed = gpsStopEventSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        ok: false,
+        error: parsed.error.issues[0]?.message || 'Invalid stop/route event payload.',
+      });
+      return;
+    }
+    if (
+      caller.role !== 'super_admin' &&
+      parsed.data.schoolId &&
+      parsed.data.schoolId !== caller.schoolId
+    ) {
+      res.status(403).json({ error: 'Cannot record stop events for another school.' });
+      return;
+    }
+    const targetSchoolId =
+      caller.role === 'super_admin'
+        ? parsed.data.schoolId || caller.schoolId
+        : caller.schoolId;
+    if (!targetSchoolId || targetSchoolId === 'platform') {
+      res.status(400).json({ error: 'A valid schoolId is required for stop/route events.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const recordedAt =
+      parsed.data.recordedAt && Number.isFinite(Date.parse(parsed.data.recordedAt))
+        ? parsed.data.recordedAt
+        : nowIso;
+    const evt: GpsStopEventRecord = {
+      id: `evt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      schoolId: targetSchoolId,
+      busId: parsed.data.busId,
+      tripId: parsed.data.tripId,
+      routeId: parsed.data.routeId,
+      stopId: parsed.data.stopId,
+      stopName: parsed.data.stopName,
+      eventType: parsed.data.eventType,
+      lat: parsed.data.lat,
+      lng: parsed.data.lng,
+      accuracyMeters: parsed.data.accuracyMeters ?? null,
+      deviationMeters: parsed.data.deviationMeters,
+      recordedAt,
+      serverReceivedAt: nowIso,
+      recordedByUserId: caller.displayUserId,
+    };
+
+    stopEvents.unshift(evt);
+    if (stopEvents.length > MAX_STOP_EVENTS) {
+      stopEvents.length = MAX_STOP_EVENTS;
+    }
+    pushSse('stop_event', evt);
+    res.status(201).json({ ok: true, event: evt });
+  });
+
+  // Fetch recent stop arrival / departure / route deviation events (school-isolated)
+  router.get('/gps/stop-events', requireAuth, (req, res) => {
+    const caller = (req as AuthedRequest).authUser!;
+    const requestedSchoolId =
+      typeof req.query.schoolId === 'string' && req.query.schoolId.trim()
+        ? req.query.schoolId.trim()
+        : undefined;
+    if (
+      caller.role !== 'super_admin' &&
+      requestedSchoolId &&
+      requestedSchoolId !== caller.schoolId
+    ) {
+      res.status(403).json({ error: 'Cross-school stop event access denied.' });
+      return;
+    }
+    const scopeSchoolId = caller.role === 'super_admin' ? requestedSchoolId : caller.schoolId;
+    const busId = typeof req.query.busId === 'string' && req.query.busId.trim() ? req.query.busId.trim() : undefined;
+    const tripId = typeof req.query.tripId === 'string' && req.query.tripId.trim() ? req.query.tripId.trim() : undefined;
+
+    const filtered = stopEvents
+      .filter((e) => (!scopeSchoolId || e.schoolId === scopeSchoolId))
+      .filter((e) => (!busId || e.busId === busId))
+      .filter((e) => (!tripId || e.tripId === tripId))
+      .slice(0, 100);
+
+    res.json({ ok: true, events: filtered, serverTime: new Date().toISOString() });
   });
 
   // Real-time Server-Sent Events stream (supports Bearer header, session cookie, or ?token= for EventSource)

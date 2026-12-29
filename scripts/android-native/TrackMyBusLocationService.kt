@@ -86,6 +86,9 @@ class TrackMyBusLocationService : Service(), LocationListener {
             prefs.edit()
                 .putBoolean(KEY_ACTIVE, false)
                 .remove(KEY_AUTH_TOKEN)
+                .remove(KEY_TRIP_ID)
+                .remove(KEY_BUS_ID)
+                .remove(KEY_ROUTE_ID)
                 .remove(KEY_LAST_ERROR)
                 .apply()
             stopTrackingUpdates()
@@ -178,6 +181,17 @@ class TrackMyBusLocationService : Service(), LocationListener {
     override fun onLocationChanged(location: Location) {
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         if (!prefs.getBoolean(KEY_ACTIVE, false)) return
+
+        // Validate real coordinate bounds and reject wildly stale cached fixes (> 5 minutes old)
+        if (location.latitude.isNaN() || location.longitude.isNaN() ||
+            location.latitude < -90.0 || location.latitude > 90.0 ||
+            location.longitude < -180.0 || location.longitude > 180.0) {
+            return
+        }
+        val ageMs = System.currentTimeMillis() - location.time
+        if (location.time > 0L && ageMs > 5 * 60 * 1000L) {
+            return
+        }
 
         // Renew partial wake lock while receiving fixes
         try {

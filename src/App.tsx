@@ -42,6 +42,7 @@ import {
   markOtaBundleReady,
   type OtaUpdateStatus,
 } from './lib/otaUpdater.ts';
+import { stopNativeForegroundService } from './lib/nativeLocationBridge.ts';
 import { UpdateNoticeBanner } from './components/UpdateNoticeBanner.tsx';
 import { TrackMyBusLogo } from './components/TrackMyBusLogo.tsx';
 import { SplashScreen } from './components/SplashScreen.tsx';
@@ -529,6 +530,11 @@ function AppInner() {
     setMobileMenuOpen(false);
     setShowAboutModal(false);
     setShowChangePassword(false);
+    try {
+      await stopNativeForegroundService();
+    } catch {
+      // Ignore if native GPS service plugin is unavailable or already stopped
+    }
     try {
       await logoutSession();
     } catch {

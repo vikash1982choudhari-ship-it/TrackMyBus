@@ -32,9 +32,11 @@ import { QrScannerPanel } from './QrScannerPanel.tsx';
 import { ConfirmModal, DashboardCard, EmptyState, StatusLabel } from './dashboard/DashboardPrimitives.tsx';
 import { RoleBottomNav, type BottomNavItem } from './dashboard/RoleBottomNav.tsx';
 import { db } from '../lib/firebase.ts';
-import { fetchConductorDelegations } from '../lib/authClient.ts';
+import { fetchConductorDelegations, getAccessToken } from '../lib/authClient.ts';
+import { apiUrl, getApiCredentialsMode } from '../config/runtime.ts';
 import {
   distanceMeters,
+  distanceToRouteMeters,
   estimateEtaMinutes,
   formatDistance,
   formatRelativeTime,
@@ -235,6 +237,8 @@ export function DriverPortal({
     queuedCount: 0,
   });
   const [activeDelegation, setActiveDelegation] = useState<ConductorDelegation | null>(null);
+  const [deviationMeters, setDeviationMeters] = useState<number | null>(null);
+  const [lastStopEventMsg, setLastStopEventMsg] = useState<string>('');
   const [, setClockTick] = useState(0);
 
   const locationProviderRef = useRef<BrowserGeolocationProvider | null>(null);
@@ -248,6 +252,18 @@ export function DriverPortal({
   const activeTripRef = useRef<Trip | undefined>(undefined);
   const busRef = useRef<Bus | undefined>(undefined);
   const orderedStopsRef = useRef<Stop[]>([]);
+  const arrivedStopIdsRef = useRef<Set<string>>(new Set());
+  const departedStopIdsRef = useRef<Set<string>>(new Set());
+  const offRouteStreakRef = useRef<number>(0);
+  const lastDeviationAlertAtRef = useRef<number>(0);
+  const broadcastEventRef = useRef(broadcastEvent);
+  const createAlertRef = useRef(createAlert);
+  const createNotificationRef = useRef(createNotification);
+  const reporterNameRef = useRef(userName);
+
+  broadcastEventRef.current = broadcastEvent;
+  createAlertRef.current = createAlert;
+  createNotificationRef.current = createNotification;
 
   if (!locationProviderRef.current) {
     locationProviderRef.current = new BrowserGeolocationProvider();
@@ -291,6 +307,16 @@ export function DriverPortal({
   activeTripRef.current = activeTrip;
   busRef.current = bus;
   orderedStopsRef.current = orderedStops;
+  reporterNameRef.current = driver?.fullName || userName;
+
+  useEffect(() => {
+    arrivedStopIdsRef.current.clear();
+    departedStopIdsRef.current.clear();
+    offRouteStreakRef.current = 0;
+    lastDeviationAlertAtRef.current = 0;
+    setDeviationMeters(null);
+    setLastStopEventMsg('');
+  }, [activeTrip?.id]);
 
   const livePkt = bus ? livePackets[bus.id] : undefined;
   const currentLat = livePkt?.lat ?? activeTrip?.currentLat ?? bus?.lastLat ?? orderedStops[0]?.lat;
@@ -551,13 +577,73 @@ export function DriverPortal({
         const isFirst = firstRealFixRef.current;
         firstRealFixRef.current = false;
 
-        // Safe automatic geofence stop detection & Hindi voice announcements
+        // Safe automatic geofence stop detection, arrival/departure recording & route deviation alerts
         let autoNextStopIdx: number | undefined;
         const currentTripForGeo = activeTripRef.current;
+        const currentBusForGeo = busRef.current;
         const stopsForGeo = orderedStopsRef.current;
-        if (currentTripForGeo && stopsForGeo.length > 0 && currentTripForGeo.status !== 'completed') {
+        const postStopEvent = async (payload: {
+          eventType: 'arrival' | 'departure' | 'route_deviation';
+          stopId?: string;
+          stopName?: string;
+          deviationMeters?: number;
+        }) => {
+          if (!currentTripForGeo || !currentBusForGeo) return;
+          try {
+            const headers: Record<string, string> = {
+              'Content-Type': 'application/json',
+              'X-Requested-With': 'TrackMyBus',
+            };
+            const tok = getAccessToken();
+            if (tok) headers.Authorization = `Bearer ${tok}`;
+            await fetch(apiUrl('/api/gps/stop-event'), {
+              method: 'POST',
+              headers,
+              credentials: getApiCredentialsMode(),
+              body: JSON.stringify({
+                schoolId: currentTripForGeo.schoolId || schoolId || 'school_primary',
+                busId: currentBusForGeo.id,
+                tripId: currentTripForGeo.id,
+                routeId: currentTripForGeo.routeId,
+                stopId: payload.stopId,
+                stopName: payload.stopName,
+                eventType: payload.eventType,
+                lat: fix.lat,
+                lng: fix.lng,
+                accuracyMeters: fix.accuracyMeters ?? null,
+                deviationMeters: payload.deviationMeters,
+                recordedAt: fix.recordedAt,
+              }),
+            });
+          } catch {
+            // Non-blocking telemetry log; live GPS stream continues normally
+          }
+        };
+
+        if (currentTripForGeo && currentBusForGeo && stopsForGeo.length > 0 && currentTripForGeo.status !== 'completed') {
           const curIdx = Math.max(0, currentTripForGeo.currentStopIndex ?? 0);
           const accuracyOkForArrival = isGpsAccuracyGoodForArrival(fix.accuracyMeters);
+          const timeLabel = formatTimeClock(fix.recordedAt);
+
+          // 1. Record departure from any previously arrived stop once bus moves > 180m away
+          if (accuracyOkForArrival) {
+            for (const st of stopsForGeo) {
+              if (arrivedStopIdsRef.current.has(st.id) && !departedStopIdsRef.current.has(st.id)) {
+                const distFromArrived = distanceMeters(fix.lat, fix.lng, st.lat, st.lng);
+                if (distFromArrived > 180) {
+                  departedStopIdsRef.current.add(st.id);
+                  setLastStopEventMsg(`Departed ${st.name} at ${timeLabel}`);
+                  void postStopEvent({
+                    eventType: 'departure',
+                    stopId: st.id,
+                    stopName: st.name,
+                  });
+                }
+              }
+            }
+          }
+
+          // 2. Arrival / approaching detection & Hindi voice announcement
           for (let i = curIdx; i < stopsForGeo.length; i += 1) {
             const st = stopsForGeo[i];
             const dist = distanceMeters(fix.lat, fix.lng, st.lat, st.lng);
@@ -582,10 +668,73 @@ export function DriverPortal({
                   : `Approaching ${st.name} (${milestone})`
               );
             }
-            if (milestone === 'arrived' && i >= curIdx) {
-              autoNextStopIdx = Math.min(i + 1, stopsForGeo.length - 1);
+            if (milestone === 'arrived') {
+              if (!arrivedStopIdsRef.current.has(st.id)) {
+                arrivedStopIdsRef.current.add(st.id);
+                setLastStopEventMsg(`Arrived at ${st.name} at ${timeLabel}`);
+                void postStopEvent({
+                  eventType: 'arrival',
+                  stopId: st.id,
+                  stopName: st.name,
+                });
+              }
+              if (i >= curIdx) {
+                autoNextStopIdx = Math.min(i + 1, stopsForGeo.length - 1);
+              }
             }
             break;
+          }
+
+          // 3. Route deviation detection (> 500m from route polyline on 2 consecutive good fixes, 5-min cooldown)
+          const devAccuracyOk = typeof fix.accuracyMeters !== 'number' || fix.accuracyMeters <= 50;
+          if (devAccuracyOk && stopsForGeo.length >= 2) {
+            const devDist = distanceToRouteMeters(fix.lat, fix.lng, stopsForGeo);
+            if (devDist !== null && devDist > 500) {
+              const roundedDev = Math.round(devDist);
+              offRouteStreakRef.current += 1;
+              if (offRouteStreakRef.current >= 2) {
+                setDeviationMeters(roundedDev);
+                const nowMs = Date.now();
+                if (nowMs - lastDeviationAlertAtRef.current >= 5 * 60 * 1000) {
+                  lastDeviationAlertAtRef.current = nowMs;
+                  const alertMsg = `ROUTE DEVIATION ALERT: ${currentBusForGeo.busNumber} is ${formatDistance(roundedDev)} off its assigned route stops (GPS ±${fix.accuracyMeters ?? '?'} m).`;
+                  void postStopEvent({
+                    eventType: 'route_deviation',
+                    deviationMeters: roundedDev,
+                  });
+                  broadcastEventRef.current({
+                    type: 'alert:emergency',
+                    busId: currentBusForGeo.id,
+                    tripId: currentTripForGeo.id,
+                    title: `${currentBusForGeo.busNumber} off route`,
+                    message: alertMsg,
+                    severity: 'high',
+                  });
+                  void createAlertRef.current({
+                    type: 'delay',
+                    severity: 'high',
+                    busId: currentBusForGeo.id,
+                    tripId: currentTripForGeo.id,
+                    lat: fix.lat,
+                    lng: fix.lng,
+                    message: alertMsg,
+                    reportedByRole: 'driver',
+                    reportedByName: reporterNameRef.current,
+                  }).catch(() => {});
+                  void createNotificationRef.current({
+                    type: 'delay',
+                    title: `${currentBusForGeo.busNumber} Route Deviation`,
+                    message: alertMsg,
+                    audience: 'admin',
+                    busId: currentBusForGeo.id,
+                    tripId: currentTripForGeo.id,
+                  }).catch(() => {});
+                }
+              }
+            } else if (devDist !== null && devDist <= 300) {
+              offRouteStreakRef.current = 0;
+              setDeviationMeters(null);
+            }
           }
         }
 
@@ -626,7 +775,7 @@ export function DriverPortal({
         setStatusMessage(err.message);
       },
     });
-  }, [acquireWakeLock, dispatchGpsPosition, releaseWakeLock, reportDriverState]);
+  }, [acquireWakeLock, dispatchGpsPosition, releaseWakeLock, reportDriverState, schoolId]);
 
   const handleStartTrip = async (alsoStartRealGps: boolean) => {
     if (!activeTrip || !bus) return;
@@ -706,8 +855,15 @@ export function DriverPortal({
     setBusy(true);
     gpsActiveRef.current = false;
     locationProviderRef.current?.stopWatching();
+    await stopNativeForegroundService();
+    setNativeStatus((prev) => ({ ...prev, active: false }));
     voiceAnnouncerRef.current?.stop();
     await releaseWakeLock();
+    arrivedStopIdsRef.current.clear();
+    departedStopIdsRef.current.clear();
+    offRouteStreakRef.current = 0;
+    lastDeviationAlertAtRef.current = 0;
+    setDeviationMeters(null);
     setGpsStatus('stopped');
 
     const { unresolvedStudents } = rosterSafetySummary;
@@ -1161,6 +1317,23 @@ export function DriverPortal({
             </div>
           </div>
         </div>
+
+        {/* Route Deviation Alert & Latest Stop Arrival/Departure Confirmation */}
+        {deviationMeters !== null && (
+          <div className="flex items-start gap-2.5 bg-amber-50 border border-amber-300 rounded-lg px-3.5 py-2.5 text-xs text-amber-900">
+            <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+            <div>
+              <span className="font-bold">Route Deviation Detected:</span>{' '}
+              Bus is approximately <span className="font-mono font-semibold">{formatDistance(deviationMeters)}</span> off the assigned route stops. School management has been alerted.
+            </div>
+          </div>
+        )}
+        {lastStopEventMsg && (
+          <div className="flex items-center gap-2 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2 text-[11px] text-emerald-900 font-medium">
+            <Check className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+            <span>{lastStopEventMsg}</span>
+          </div>
+        )}
 
         {/* Honest Error / Offline / Background Alerts */}
         {hasSyncProblem && (

@@ -615,8 +615,21 @@ function extractSessionToken(
   if (cookies[SESSION_COOKIE_NAME]) {
     return { token: cookies[SESSION_COOKIE_NAME], usedCookie: true };
   }
-  if (allowQueryToken && typeof req.query.token === 'string' && req.query.token.trim()) {
-    return { token: req.query.token.trim(), usedCookie: false };
+  if (allowQueryToken) {
+    const expressToken =
+      req.query && typeof req.query.token === 'string' ? req.query.token.trim() : '';
+    if (expressToken) {
+      return { token: expressToken, usedCookie: false };
+    }
+    if (typeof req.url === 'string' && req.url.includes('?')) {
+      try {
+        const parsedUrl = new URL(req.url, 'http://localhost');
+        const urlToken = parsedUrl.searchParams.get('token')?.trim();
+        if (urlToken) return { token: urlToken, usedCookie: false };
+      } catch {
+        // Ignore malformed URL
+      }
+    }
   }
   return { token: null, usedCookie: false };
 }

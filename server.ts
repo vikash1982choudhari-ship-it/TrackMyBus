@@ -38,6 +38,7 @@ const PORT = IS_PROD ? Number(process.env.PORT || 3000) : Number(process.env.DEF
 const HOST = '0.0.0.0';
 
 const ALLOWED_OSRM_HOSTS = new Set(['router.project-osrm.org']);
+const ALLOWED_NOMINATIM_HOSTS = new Set(['nominatim.openstreetmap.org']);
 const ALLOWED_TILE_HOSTS = new Set([
   'tile.openstreetmap.org',
   'a.tile.openstreetmap.org',
@@ -96,7 +97,19 @@ if (process.env.MAP_ALLOWED_HOSTS) {
     if (h && isPublicHostname(h)) {
       ALLOWED_OSRM_HOSTS.add(h);
       ALLOWED_TILE_HOSTS.add(h);
+      ALLOWED_NOMINATIM_HOSTS.add(h);
     }
+  }
+}
+
+if (process.env.NOMINATIM_BASE_URL) {
+  try {
+    const parsed = new URL(process.env.NOMINATIM_BASE_URL);
+    if ((parsed.protocol === 'https:' || parsed.protocol === 'http:') && isPublicHostname(parsed.hostname)) {
+      ALLOWED_NOMINATIM_HOSTS.add(parsed.hostname.toLowerCase());
+    }
+  } catch {
+    // ignore malformed env value
   }
 }
 
@@ -260,9 +273,8 @@ const gpsPayloadSchema = z.object({
 
 const subscribeSchema = z.object({
   type: z.literal('subscribe'),
-  role: z.enum(['super_admin', 'school_owner', 'principal', 'admin', 'teacher', 'driver', 'conductor', 'school_staff', 'parent']),
-  schoolId: z.string().min(1).max(64).optional(),
   busIds: z.array(z.string().max(128)).max(50).default([]),
+  schoolId: z.string().min(1).max(64).optional(),
 });
 
 const eventBroadcastSchema = z.object({
@@ -1132,6 +1144,132 @@ async function startServer() {
     }
   });
 
+  // Policy-compliant Free OpenStreetMap Nominatim Geocoding Proxy
+  // Respects OSM Nominatim Usage Policy: max 1 req/sec global throttle, identifying User-Agent, 1h TTL cache.
+  const NOMINATIM_CACHE_TTL_MS = 60 * 60 * 1000;
+  const NOMINATIM_MAX_CACHE = 500;
+  const nominatimCache = new Map<string, { expiresAt: number; payload: unknown }>();
+  let nominatimLastCallAt = 0;
+
+  async function fetchNominatimJson(upstreamUrl: string): Promise<{ ok: true; data: unknown; cached: boolean } | { ok: false; status: number; error: string }> {
+    const now = Date.now();
+    const hit = nominatimCache.get(upstreamUrl);
+    if (hit && hit.expiresAt > now) {
+      return { ok: true, data: hit.payload, cached: true };
+    }
+    const elapsed = now - nominatimLastCallAt;
+    if (elapsed < 1100) {
+      return {
+        ok: false,
+        status: 429,
+        error: 'Nominatim rate limit active (max 1 request/sec per OpenStreetMap policy). Please retry in a moment.',
+      };
+    }
+    nominatimLastCallAt = now;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    try {
+      const upstream = await fetch(upstreamUrl, {
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'TrackMyBus/1.0 (School Bus Safety App; free-osm-policy)',
+          Accept: 'application/json',
+        },
+      });
+      if (!upstream.ok) {
+        return { ok: false, status: 502, error: `Geocoding service returned HTTP ${upstream.status}.` };
+      }
+      const data = await upstream.json();
+      nominatimCache.set(upstreamUrl, { expiresAt: now + NOMINATIM_CACHE_TTL_MS, payload: data });
+      if (nominatimCache.size > NOMINATIM_MAX_CACHE) {
+        const oldestKey = nominatimCache.keys().next().value;
+        if (oldestKey) nominatimCache.delete(oldestKey);
+      }
+      return { ok: true, data, cached: false };
+    } catch {
+      return { ok: false, status: 504, error: 'Geocoding request timed out.' };
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  function resolveNominatimOrigin(): string | null {
+    const base = (process.env.NOMINATIM_BASE_URL || 'https://nominatim.openstreetmap.org').trim();
+    try {
+      const u = new URL(base);
+      if ((u.protocol !== 'https:' && u.protocol !== 'http:') || !ALLOWED_NOMINATIM_HOSTS.has(u.hostname.toLowerCase())) {
+        return null;
+      }
+      return u.origin;
+    } catch {
+      return null;
+    }
+  }
+
+  app.get('/api/maps/geocode', requireAuth, async (req, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    if (q.length < 3 || q.length > 200) {
+      res.status(400).json({ error: 'Search query must be between 3 and 200 characters.' });
+      return;
+    }
+    const origin = resolveNominatimOrigin();
+    if (!origin) {
+      res.status(403).json({ error: 'Nominatim host is not allowlisted.' });
+      return;
+    }
+    const countryCodes =
+      typeof req.query.countrycodes === 'string' && /^[a-z,]{2,20}$/i.test(req.query.countrycodes.trim())
+        ? req.query.countrycodes.trim().toLowerCase()
+        : 'in';
+    const url = `${origin}/search?format=jsonv2&limit=5&countrycodes=${encodeURIComponent(countryCodes)}&q=${encodeURIComponent(q)}`;
+    const result = await fetchNominatimJson(url);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    const rows = Array.isArray(result.data) ? result.data : [];
+    res.json({
+      provider: 'nominatim',
+      cached: result.cached,
+      attribution: '© OpenStreetMap contributors',
+      results: rows.map((r: { lat?: string; lon?: string; display_name?: string; type?: string }) => ({
+        lat: Number(r.lat),
+        lng: Number(r.lon),
+        displayName: String(r.display_name || ''),
+        type: String(r.type || ''),
+      })).filter((item) => Number.isFinite(item.lat) && Number.isFinite(item.lng)),
+    });
+  });
+
+  app.get('/api/maps/reverse-geocode', requireAuth, async (req, res) => {
+    const lat = Number(req.query.lat);
+    const lng = Number(req.query.lng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+      res.status(400).json({ error: 'Valid lat and lng query parameters are required.' });
+      return;
+    }
+    const origin = resolveNominatimOrigin();
+    if (!origin) {
+      res.status(403).json({ error: 'Nominatim host is not allowlisted.' });
+      return;
+    }
+    // Round to 4 decimals (~11m) to improve cache hit ratio and respect Nominatim usage policy
+    const url = `${origin}/reverse?format=jsonv2&lat=${lat.toFixed(4)}&lon=${lng.toFixed(4)}`;
+    const result = await fetchNominatimJson(url);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    const data = result.data as { display_name?: string; address?: Record<string, string> };
+    res.json({
+      provider: 'nominatim',
+      cached: result.cached,
+      attribution: '© OpenStreetMap contributors',
+      displayName: String(data?.display_name || ''),
+      address: data?.address || null,
+    });
+  });
+
   // HTTP + WebSocket Server
   const server = http.createServer(app);
   const wss = new WebSocketServer({
@@ -1174,11 +1312,22 @@ async function startServer() {
 
   wss.on('connection', (ws, req) => {
     const authRes = getAuthenticatedUserFromRequest(req as express.Request, true);
+    if (!authRes) {
+      try {
+        ws.close(4001, 'Authentication required');
+      } catch {
+        // ignore close error
+      }
+      return;
+    }
+    // Authoritative role, userId & schoolId ALWAYS come strictly from verified server session
+    const verifiedRole = authRes.account.role;
+    const verifiedSchoolId = authRes.account.schoolId;
     const meta: ClientMeta = {
       ws,
-      userId: authRes?.account.userId,
-      role: authRes?.account.role || 'parent',
-      schoolId: authRes?.account.schoolId,
+      userId: authRes.account.userId,
+      role: verifiedRole,
+      schoolId: verifiedSchoolId,
       busRooms: new Set<string>(),
     };
     clients.add(meta);
@@ -1195,19 +1344,15 @@ async function startServer() {
 
         const sub = subscribeSchema.safeParse(parsed);
         if (sub.success) {
-          meta.role = sub.data.role;
-          meta.schoolId = sub.data.schoolId;
+          // Never allow clients to escalate role or switch schoolId (only super_admin may filter by schoolId)
+          const effectiveSchoolFilter =
+            verifiedRole === 'super_admin' ? sub.data.schoolId : verifiedSchoolId;
           meta.busRooms = new Set(sub.data.busIds);
           const relevantBuses = Array.from(liveBusState.values()).filter((b) => {
-            if (
-              meta.role !== 'super_admin' &&
-              meta.schoolId &&
-              b.schoolId &&
-              b.schoolId !== meta.schoolId
-            ) {
+            if (effectiveSchoolFilter && effectiveSchoolFilter !== 'platform' && b.schoolId !== effectiveSchoolFilter) {
               return false;
             }
-            return meta.role === 'parent' ? meta.busRooms.has(b.busId) : true;
+            return verifiedRole === 'parent' ? meta.busRooms.has(b.busId) : true;
           });
           try {
             ws.send(JSON.stringify({ type: 'snapshot', buses: relevantBuses }));
@@ -1219,21 +1364,21 @@ async function startServer() {
 
         const gps = gpsPayloadSchema.safeParse(parsed);
         if (gps.success) {
-          const targetSchoolId = gps.data.schoolId || meta.schoolId;
-          if (!targetSchoolId || targetSchoolId === 'platform') {
-            return;
-          }
-          // Enforce school-wise isolation: non-super_admin cannot publish to another school
-          if (meta.role !== 'super_admin' && meta.schoolId && targetSchoolId !== meta.schoolId) {
-            return;
-          }
-          // Only drivers and school admins may publish GPS coordinates via WebSocket
+          // Only drivers and authorized school admins may publish GPS coordinates via WebSocket
           if (
-            meta.role !== 'driver' &&
-            meta.role !== 'admin' &&
-            meta.role !== 'principal' &&
-            meta.role !== 'super_admin'
+            verifiedRole !== 'driver' &&
+            verifiedRole !== 'admin' &&
+            verifiedRole !== 'principal' &&
+            verifiedRole !== 'school_owner' &&
+            verifiedRole !== 'super_admin'
           ) {
+            return;
+          }
+          const targetSchoolId =
+            verifiedRole === 'super_admin'
+              ? gps.data.schoolId || verifiedSchoolId
+              : verifiedSchoolId;
+          if (!targetSchoolId || targetSchoolId === 'platform') {
             return;
           }
           gpsRelayHub.ingestUpdate({
@@ -1258,10 +1403,16 @@ async function startServer() {
 
         const evt = eventBroadcastSchema.safeParse(parsed);
         if (evt.success) {
+          if (evt.data.type === 'map:provider_changed' && verifiedRole !== 'super_admin') {
+            return;
+          }
+          if (verifiedRole === 'parent' && evt.data.type !== 'alert:emergency') {
+            return;
+          }
           const evtSchoolId =
-            typeof evt.data.payload?.schoolId === 'string'
+            verifiedRole === 'super_admin' && typeof evt.data.payload?.schoolId === 'string'
               ? evt.data.payload.schoolId
-              : meta.schoolId;
+              : verifiedSchoolId;
           broadcastToAuthorized(
             JSON.stringify({
               ...evt.data,

@@ -1,5 +1,5 @@
 import L from 'leaflet';
-import { formatRelativeTime, type GpsFreshness } from '../../lib/geo.ts';
+import { formatRelativeTime, headingToCardinal, type GpsFreshness } from '../../lib/geo.ts';
 import type { GpsSourceType } from '../../types/models.ts';
 
 export function escapeMapHtml(str: string): string {
@@ -17,6 +17,7 @@ export interface SchoolBusMarkerData {
   routeName?: string;
   schoolName?: string;
   speedKmh?: number;
+  heading?: number;
   accuracyMeters?: number | null;
   gpsSource?: GpsSourceType;
   driverState?: string;
@@ -191,10 +192,20 @@ export function createSchoolBusLeafletIcon(data: SchoolBusMarkerData): L.DivIcon
     ? `<span style="position:absolute;inset:-4px;border-radius:11px;border:2px solid #10B981;opacity:0.7;pointer-events:none;"></span>`
     : '';
 
+  const hasHeading =
+    typeof data.heading === 'number' &&
+    Number.isFinite(data.heading) &&
+    ((data.speedKmh ?? 0) > 0.5 || data.heading > 0);
+  const headingDeg = hasHeading ? Math.round(((data.heading! % 360) + 360) % 360) : 0;
+  const headingArrow = hasHeading
+    ? `<span title="Heading ${headingDeg}°" style="display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;border-radius:9999px;background:#1E3A8A;color:#FACC15;font-size:9px;font-weight:900;line-height:1;transform:rotate(${headingDeg}deg);box-shadow:0 1px 3px rgba(15,23,42,0.3);">▲</span>`
+    : '';
+
   const html = `<div style="display:flex;flex-direction:column;align-items:center;transform:translate(-50%,-88%);cursor:pointer;position:relative;">
     <div style="margin-bottom:2px;display:inline-flex;align-items:center;gap:4px;background:${labelBg};color:${labelColor};border:1.5px solid ${labelBorder};border-radius:6px;padding:1.5px 6px;font-size:10px;font-weight:700;font-family:'JetBrains Mono',monospace;white-space:nowrap;box-shadow:0 2px 6px rgba(15,23,42,0.18);line-height:1.15;">
       <span style="width:6px;height:6px;border-radius:9999px;background:${dotColor};display:inline-block;"></span>
       <span>${escapeMapHtml(data.busNumber)}</span>
+      ${headingArrow}
     </div>
     <div style="position:relative;display:inline-flex;align-items:center;justify-content:center;background:rgba(255,255,255,0.94);border-radius:8px;padding:2px 4px;${frameRing}">
       ${pulseRing}
@@ -243,6 +254,7 @@ export function buildSchoolBusPopupHtml(data: SchoolBusMarkerData): string {
     ${data.registrationNo ? `<div style="font-size:11px;color:#64748B;">${escapeMapHtml(data.registrationNo)}</div>` : ''}
     <div style="font-size:11px;color:#0F172A;margin-top:6px;padding-top:6px;border-top:1px solid #E2E8F0;font-family:'JetBrains Mono',monospace;line-height:1.5;">
       Speed: ${Math.round((data.speedKmh ?? 0) * 10) / 10} km/h<br/>
+      ${typeof data.heading === 'number' && Number.isFinite(data.heading) && ((data.speedKmh ?? 0) > 0.5 || data.heading > 0) ? `Direction: ${escapeMapHtml(headingToCardinal(data.heading))} (${Math.round(data.heading)}°)<br/>` : ''}
       ${typeof data.accuracyMeters === 'number' ? `Accuracy: ±${Math.round(data.accuracyMeters)} m<br/>` : ''}
       Source: ${isRealGps ? 'Real Mobile GPS' : 'Last Stored GPS'}<br/>
       Last GPS: ${escapeMapHtml(formatRelativeTime(data.updatedAt))}

@@ -302,6 +302,7 @@ export function LiveBusMap({
         routeName: routeObj ? `${routeObj.code} · ${routeObj.name}` : undefined,
         schoolName,
         speedKmh: speed,
+        heading: live?.heading ?? bus.lastHeading ?? 0,
         accuracyMeters: live?.accuracyMeters ?? null,
         gpsSource: live?.gpsSource,
         driverState: live?.driverState,

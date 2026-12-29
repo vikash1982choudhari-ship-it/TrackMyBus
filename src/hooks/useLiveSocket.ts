@@ -327,7 +327,9 @@ export function useLiveSocket(
       return;
     }
 
-    const url = getWebSocketUrl('/ws');
+    const baseWsUrl = getWebSocketUrl('/ws');
+    const wsToken = getAccessToken();
+    const url = wsToken ? `${baseWsUrl}?token=${encodeURIComponent(wsToken)}` : baseWsUrl;
     let socket: WebSocket;
     try {
       socket = new WebSocket(url);
@@ -341,8 +343,7 @@ export function useLiveSocket(
       socket.send(
         JSON.stringify({
           type: 'subscribe',
-          role,
-          schoolId,
+          ...(role === 'super_admin' && schoolId ? { schoolId } : {}),
           busIds: busIdsKey ? busIdsKey.split(',') : [],
         })
       );

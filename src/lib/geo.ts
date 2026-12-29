@@ -1,4 +1,5 @@
-import { apiUrl } from '../config/runtime.ts';
+import { apiUrl, getApiCredentialsMode } from '../config/runtime.ts';
+import { getAccessToken } from './authClient.ts';
 import type { Stop } from '../types/models.ts';
 
 export const DEFAULT_OSM_TILE_URL =
@@ -138,4 +139,100 @@ export async function fetchOsrmRoute(
     // Graceful fallback to direct stop coordinates
   }
   return stops.map((s) => [s.lat, s.lng]);
+}
+
+/** Convert GPS bearing in degrees (0-360) to cardinal compass label */
+export function headingToCardinal(deg?: number | null): string {
+  if (typeof deg !== 'number' || !Number.isFinite(deg)) return '—';
+  const normalized = ((deg % 360) + 360) % 360;
+  const dirs = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+  return dirs[Math.round(normalized / 45) % 8];
+}
+
+/** Shortest distance in meters from point P to segment AB using local equirectangular projection */
+export function distanceToSegmentMeters(
+  pLat: number,
+  pLng: number,
+  aLat: number,
+  aLng: number,
+  bLat: number,
+  bLng: number
+): number {
+  const refLatRad = (((aLat + bLat) / 2) * Math.PI) / 180;
+  const metersPerDegLat = 111_320;
+  const metersPerDegLng = 111_320 * Math.cos(refLatRad);
+  const ax = (aLng - pLng) * metersPerDegLng;
+  const ay = (aLat - pLat) * metersPerDegLat;
+  const bx = (bLng - pLng) * metersPerDegLng;
+  const by = (bLat - pLat) * metersPerDegLat;
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq < 1e-6) return Math.round(Math.hypot(ax, ay));
+  const t = Math.max(0, Math.min(1, -(ax * dx + ay * dy) / lenSq));
+  return Math.round(Math.hypot(ax + t * dx, ay + t * dy));
+}
+
+/** Shortest distance in meters from current GPS position to an ordered list of route stops/points */
+export function distanceToRouteMeters(
+  lat: number,
+  lng: number,
+  routePoints: ReadonlyArray<{ lat: number; lng: number }>
+): number | null {
+  if (routePoints.length === 0) return null;
+  if (routePoints.length === 1) {
+    return distanceMeters(lat, lng, routePoints[0].lat, routePoints[0].lng);
+  }
+  let best = Infinity;
+  for (let i = 0; i < routePoints.length - 1; i += 1) {
+    const d = distanceToSegmentMeters(
+      lat,
+      lng,
+      routePoints[i].lat,
+      routePoints[i].lng,
+      routePoints[i + 1].lat,
+      routePoints[i + 1].lng
+    );
+    if (d < best) best = d;
+  }
+  return Number.isFinite(best) ? best : null;
+}
+
+export interface GeocodedPlace {
+  lat: number;
+  lng: number;
+  displayName: string;
+  type: string;
+}
+
+function buildGeoAuthHeaders(): HeadersInit {
+  const token = getAccessToken();
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
+/** Free policy-compliant forward geocoding via backend Nominatim proxy (rate limited <1 req/s + cached) */
+export async function geocodeAddress(query: string, countrycodes = 'in'): Promise<GeocodedPlace[]> {
+  const trimmed = query.trim();
+  if (trimmed.length < 3) return [];
+  const params = new URLSearchParams({ q: trimmed, countrycodes });
+  const res = await fetch(apiUrl(`/api/maps/geocode?${params.toString()}`), {
+    headers: buildGeoAuthHeaders(),
+    credentials: getApiCredentialsMode(),
+  });
+  if (!res.ok) return [];
+  const data = (await res.json()) as { results?: GeocodedPlace[] };
+  return Array.isArray(data.results) ? data.results : [];
+}
+
+/** Free policy-compliant reverse geocoding via backend Nominatim proxy (rate limited <1 req/s + cached) */
+export async function reverseGeocodeCoords(lat: number, lng: number): Promise<string | null> {
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  const params = new URLSearchParams({ lat: String(lat), lng: String(lng) });
+  const res = await fetch(apiUrl(`/api/maps/reverse-geocode?${params.toString()}`), {
+    headers: buildGeoAuthHeaders(),
+    credentials: getApiCredentialsMode(),
+  });
+  if (!res.ok) return null;
+  const data = (await res.json()) as { displayName?: string };
+  return data.displayName || null;
 }
