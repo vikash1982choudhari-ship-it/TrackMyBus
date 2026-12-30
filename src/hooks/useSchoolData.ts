@@ -1002,6 +1002,128 @@ export function useSchoolData(user: User | null, authReady: boolean, schoolId?: 
     [writeAudit, refreshReferenceData]
   );
 
+  const updateBus = useCallback(
+    async (
+      busId: string,
+      patch: {
+        busNumber?: string;
+        registrationNo?: string;
+        capacity?: number;
+        model?: string;
+        routeId?: string;
+        driverId?: string;
+        conductorId?: string;
+        status?: Bus['status'];
+      }
+    ) => {
+      const nextPayload: Record<string, unknown> = {
+        updatedAt: serverTimestamp(),
+      };
+      if (patch.busNumber !== undefined) nextPayload.busNumber = patch.busNumber.trim().toUpperCase();
+      if (patch.registrationNo !== undefined) nextPayload.registrationNo = patch.registrationNo.trim().toUpperCase();
+      if (patch.capacity !== undefined) {
+        const cap = Number(patch.capacity);
+        if (!Number.isFinite(cap) || cap < 5 || cap > 120) {
+          throw new Error('Bus capacity must be between 5 and 120 seats.');
+        }
+        nextPayload.capacity = cap;
+      }
+      if (patch.model !== undefined) nextPayload.model = patch.model.trim();
+      if (patch.routeId !== undefined) nextPayload.routeId = patch.routeId.trim();
+      if (patch.driverId !== undefined) nextPayload.driverId = patch.driverId.trim();
+      if (patch.conductorId !== undefined) nextPayload.conductorId = patch.conductorId.trim();
+      if (patch.status !== undefined) nextPayload.status = patch.status;
+      try {
+        await updateDoc(doc(db, 'buses', busId), nextPayload);
+        await writeAudit('bus_updated', 'bus', busId, `Updated bus ${String(nextPayload.busNumber || busId)}.`);
+        await refreshReferenceData();
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, `buses/${busId}`);
+      }
+    },
+    [writeAudit, refreshReferenceData]
+  );
+
+  const updateStop = useCallback(
+    async (
+      stopId: string,
+      patch: {
+        code?: string;
+        name?: string;
+        landmark?: string;
+        lat?: number;
+        lng?: number;
+        scheduledMorningTime?: string;
+        scheduledAfternoonTime?: string;
+      }
+    ) => {
+      const nextPayload: Record<string, unknown> = {
+        updatedAt: serverTimestamp(),
+      };
+      if (patch.code !== undefined) nextPayload.code = patch.code.trim().toUpperCase();
+      if (patch.name !== undefined) nextPayload.name = patch.name.trim();
+      if (patch.landmark !== undefined) nextPayload.landmark = patch.landmark.trim();
+      if (patch.lat !== undefined) {
+        const lat = Number(patch.lat);
+        if (!Number.isFinite(lat) || lat < -90 || lat > 90) {
+          throw new Error('Latitude must be between -90 and 90.');
+        }
+        nextPayload.lat = lat;
+      }
+      if (patch.lng !== undefined) {
+        const lng = Number(patch.lng);
+        if (!Number.isFinite(lng) || lng < -180 || lng > 180) {
+          throw new Error('Longitude must be between -180 and 180.');
+        }
+        nextPayload.lng = lng;
+      }
+      if (patch.scheduledMorningTime !== undefined) nextPayload.scheduledMorningTime = patch.scheduledMorningTime.trim();
+      if (patch.scheduledAfternoonTime !== undefined) nextPayload.scheduledAfternoonTime = patch.scheduledAfternoonTime.trim();
+      try {
+        await updateDoc(doc(db, 'stops', stopId), nextPayload);
+        await writeAudit('stop_updated', 'stop', stopId, `Updated stop ${String(nextPayload.name || nextPayload.code || stopId)}.`);
+        await refreshReferenceData();
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, `stops/${stopId}`);
+      }
+    },
+    [writeAudit, refreshReferenceData]
+  );
+
+  const updateRoute = useCallback(
+    async (
+      routeId: string,
+      patch: {
+        code?: string;
+        name?: string;
+        shift?: 'morning' | 'afternoon' | 'both';
+        stopIds?: string[];
+        distanceKm?: number;
+        estimatedMinutes?: number;
+        status?: 'active' | 'inactive';
+      }
+    ) => {
+      const nextPayload: Record<string, unknown> = {
+        updatedAt: serverTimestamp(),
+      };
+      if (patch.code !== undefined) nextPayload.code = patch.code.trim().toUpperCase();
+      if (patch.name !== undefined) nextPayload.name = patch.name.trim();
+      if (patch.shift !== undefined) nextPayload.shift = patch.shift;
+      if (patch.stopIds !== undefined) nextPayload.stopIds = patch.stopIds.slice(0, 30);
+      if (patch.distanceKm !== undefined) nextPayload.distanceKm = Math.max(0, Math.min(200, Number(patch.distanceKm) || 0));
+      if (patch.estimatedMinutes !== undefined) nextPayload.estimatedMinutes = Math.max(0, Math.min(300, Number(patch.estimatedMinutes) || 0));
+      if (patch.status !== undefined) nextPayload.status = patch.status;
+      try {
+        await updateDoc(doc(db, 'routes', routeId), nextPayload);
+        await writeAudit('route_updated', 'route', routeId, `Updated route ${String(nextPayload.code || routeId)}.`);
+        await refreshReferenceData();
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, `routes/${routeId}`);
+      }
+    },
+    [writeAudit, refreshReferenceData]
+  );
+
   const addStaffMember = useCallback(
     async (kind: 'driver' | 'conductor' | 'school_staff', data: Record<string, string>) => {
       const colName = kind === 'driver' ? 'drivers' : kind === 'conductor' ? 'conductors' : 'school_staff';
@@ -1135,8 +1257,11 @@ export function useSchoolData(user: User | null, authReady: boolean, schoolId?: 
     manualCorrectAttendance,
     addParent,
     addBus,
+    updateBus,
     addStop,
+    updateStop,
     addRoute,
+    updateRoute,
     addStaffMember,
     createTrip,
     saveMapSettings,

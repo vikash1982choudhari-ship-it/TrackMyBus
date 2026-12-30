@@ -3,6 +3,7 @@ import {
   getApiConfigError,
   getApiCredentialsMode,
   getApiDiagnosticTarget,
+  isNativePlatform,
 } from '../config/runtime.ts';
 
 export type AppAuthRole =
@@ -221,15 +222,43 @@ export function assertValidAuthUser(candidate: unknown, context: string): AuthUs
   return candidate;
 }
 
-// Bearer token strictly held in JS memory (never localStorage or sessionStorage)
+// Web sessions keep Bearer tokens strictly in JS memory + HttpOnly cookies.
+// On native Capacitor Android/iOS WebViews (where third-party cookies are blocked),
+// persist the opaque session token so app resume / OS process recreation preserves login
+// until the user explicitly logs out or the server invalidates the token.
+const NATIVE_SESSION_STORAGE_KEY = 'tmb_native_session_v1';
 let inMemoryAccessToken: string | null = null;
+
+function readNativeSessionToken(): string | null {
+  if (!isNativePlatform() || typeof localStorage === 'undefined') return null;
+  try {
+    const val = localStorage.getItem(NATIVE_SESSION_STORAGE_KEY);
+    return typeof val === 'string' && val.trim().length > 0 ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+function setSessionToken(token: string | null): void {
+  inMemoryAccessToken = token && token.trim().length > 0 ? token : null;
+  if (!isNativePlatform() || typeof localStorage === 'undefined') return;
+  try {
+    if (inMemoryAccessToken) {
+      localStorage.setItem(NATIVE_SESSION_STORAGE_KEY, inMemoryAccessToken);
+    } else {
+      localStorage.removeItem(NATIVE_SESSION_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage quota / private mode failures
+  }
+}
 
 export function getAccessToken(): string | null {
   return inMemoryAccessToken;
 }
 
 export function clearMemoryToken(): void {
-  inMemoryAccessToken = null;
+  setSessionToken(null);
 }
 
 async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -321,7 +350,7 @@ export async function bootstrapFirstAdmin(input: {
     body: JSON.stringify(input),
   });
   const user = assertValidAuthUser(data.user, 'admin setup');
-  inMemoryAccessToken = typeof data.accessToken === 'string' ? data.accessToken : null;
+  setSessionToken(typeof data.accessToken === 'string' ? data.accessToken : null);
   return user;
 }
 
@@ -331,20 +360,26 @@ export async function loginWithCredentials(userId: string, password: string): Pr
     body: JSON.stringify({ userId, password }),
   });
   const user = assertValidAuthUser(data.user, 'login');
-  inMemoryAccessToken = typeof data.accessToken === 'string' && data.accessToken ? data.accessToken : null;
+  setSessionToken(typeof data.accessToken === 'string' && data.accessToken ? data.accessToken : null);
   return user;
 }
 
 export async function restoreSession(): Promise<AuthUser | null> {
+  if (!inMemoryAccessToken) {
+    const persisted = readNativeSessionToken();
+    if (persisted) {
+      inMemoryAccessToken = persisted;
+    }
+  }
   try {
     const data = await apiRequest<{ user?: unknown }>('/api/auth/session');
     if (!isValidAuthUser(data.user)) {
-      inMemoryAccessToken = null;
+      setSessionToken(null);
       return null;
     }
     return data.user;
   } catch {
-    inMemoryAccessToken = null;
+    setSessionToken(null);
     return null;
   }
 }
@@ -353,7 +388,7 @@ export async function logoutSession(): Promise<void> {
   try {
     await apiRequest<{ ok: boolean }>('/api/auth/logout', { method: 'POST' });
   } finally {
-    inMemoryAccessToken = null;
+    setSessionToken(null);
   }
 }
 
@@ -384,7 +419,7 @@ export async function bootstrapSuperAdmin(input: {
     body: JSON.stringify(input),
   });
   const user = assertValidAuthUser(data.user, 'super admin setup');
-  inMemoryAccessToken = typeof data.accessToken === 'string' ? data.accessToken : null;
+  setSessionToken(typeof data.accessToken === 'string' ? data.accessToken : null);
   return user;
 }
 
@@ -394,7 +429,7 @@ export async function loginAsSuperAdmin(userId: string, password: string): Promi
     body: JSON.stringify({ userId, password }),
   });
   const user = assertValidAuthUser(data.user, 'super admin login');
-  inMemoryAccessToken = typeof data.accessToken === 'string' ? data.accessToken : null;
+  setSessionToken(typeof data.accessToken === 'string' ? data.accessToken : null);
   return user;
 }
 

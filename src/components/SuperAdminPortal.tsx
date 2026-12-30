@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   Activity,
   AlertCircle,
@@ -142,7 +142,28 @@ export function SuperAdminPortal({
   const [gateError, setGateError] = useState('');
 
   // Authenticated state
-  const [activeTab, setActiveTab] = useState<SuperTab>('overview');
+  const [activeTab, setActiveTab] = useState<SuperTab>(() => {
+    if (typeof sessionStorage === 'undefined') return 'overview';
+    try {
+      const saved = sessionStorage.getItem('tmb_super_tab_v1');
+      if (
+        saved === 'overview' ||
+        saved === 'requests' ||
+        saved === 'schools' ||
+        saved === 'reports' ||
+        saved === 'settings' ||
+        saved === 'backups' ||
+        saved === 'audit'
+      ) {
+        return saved;
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    return 'overview';
+  });
+  const [showExitModal, setShowExitModal] = useState(false);
+  const tabHistoryRef = useRef<SuperTab[]>([]);
   const [overview, setOverview] = useState<SuperAdminOverview | null>(null);
   const [logs, setLogs] = useState<PlatformAuditLogItem[]>([]);
   const [auditSchoolFilter, setAuditSchoolFilter] = useState('');
@@ -366,7 +387,105 @@ export function SuperAdminPortal({
     }
   };
 
+  const navigateTab = useCallback(
+    (next: SuperTab) => {
+      if (next !== activeTab) {
+        tabHistoryRef.current = [...tabHistoryRef.current.slice(-24), activeTab];
+        try {
+          window.history.pushState({ tmbSuperNav: true }, '', window.location.href);
+        } catch {
+          // Ignore restricted history environments
+        }
+      }
+      setActiveTab(next);
+      setShowExitModal(false);
+      try {
+        sessionStorage.setItem('tmb_super_tab_v1', next);
+      } catch {
+        // Ignore storage errors
+      }
+    },
+    [activeTab]
+  );
+
+  const goToSuperDashboard = useCallback(() => {
+    tabHistoryRef.current = [];
+    setActiveTab('overview');
+    setShowChangePassword(false);
+    setShowExitModal(false);
+    try {
+      sessionStorage.setItem('tmb_super_tab_v1', 'overview');
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const handleSuperBack = useCallback(() => {
+    if (showExitModal) {
+      setShowExitModal(false);
+      return;
+    }
+    if (showChangePassword && !currentUser?.mustChangePassword) {
+      setShowChangePassword(false);
+      return;
+    }
+    const prev = tabHistoryRef.current.pop();
+    if (prev) {
+      setActiveTab(prev);
+      try {
+        sessionStorage.setItem('tmb_super_tab_v1', prev);
+      } catch {
+        // Ignore storage errors
+      }
+      return;
+    }
+    if (activeTab !== 'overview') {
+      setActiveTab('overview');
+      try {
+        sessionStorage.setItem('tmb_super_tab_v1', 'overview');
+      } catch {
+        // Ignore storage errors
+      }
+      return;
+    }
+    setShowExitModal(true);
+  }, [showExitModal, showChangePassword, currentUser?.mustChangePassword, activeTab]);
+
+  const handleSuperBackRef = useRef(handleSuperBack);
+  handleSuperBackRef.current = handleSuperBack;
+
+  useEffect(() => {
+    if (!isSuperAuthed) return;
+    try {
+      window.history.pushState({ tmbSuperGuard: true }, '', window.location.href);
+    } catch {
+      // Ignore restricted history environments
+    }
+    const onPop = () => {
+      handleSuperBackRef.current();
+      try {
+        window.history.pushState({ tmbSuperGuard: true }, '', window.location.href);
+      } catch {
+        // Ignore restricted history environments
+      }
+    };
+    window.addEventListener('popstate', onPop);
+    let unsub: (() => void) | null = null;
+    void import('../lib/nativeNavigation.ts').then(({ subscribeAndroidBackButton }) => {
+      unsub = subscribeAndroidBackButton(() => handleSuperBackRef.current());
+    });
+    return () => {
+      window.removeEventListener('popstate', onPop);
+      unsub?.();
+    };
+  }, [isSuperAuthed]);
+
   const handleLogout = async () => {
+    try {
+      sessionStorage.removeItem('tmb_super_tab_v1');
+    } catch {
+      // Ignore storage errors
+    }
     try {
       await logoutSession();
     } catch {
@@ -993,7 +1112,7 @@ export function SuperAdminPortal({
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setActiveTab(item.id)}
+                onClick={() => navigateTab(item.id)}
                 className={`w-full flex items-center justify-between gap-2 px-3 py-2 text-sm font-medium rounded-lg transition-colors cursor-pointer ${
                   active
                     ? 'bg-amber-400 text-slate-950 font-semibold'
@@ -1059,18 +1178,49 @@ export function SuperAdminPortal({
 
       {/* Main Content */}
       <div className="flex-1 min-w-0 flex flex-col">
-        <header className="h-16 bg-[#0F172A] text-white border-b border-slate-800 px-4 lg:px-8 flex items-center justify-between gap-4 sticky top-0 z-20">
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="lg:hidden">
-              <TrackMyBusLogo size={30} />
-            </div>
-            <div>
-              <h1 className="font-display text-base font-bold text-white truncate">
+        <header className="bg-[#0F172A] text-white border-b border-slate-800 sticky top-0 z-20 pt-[env(safe-area-inset-top)]">
+          <div className="h-16 px-2.5 sm:px-4 lg:px-6 flex items-center justify-between gap-2">
+            {/* LEFT: Back Button */}
+            <button
+              type="button"
+              onClick={handleSuperBack}
+              aria-label={activeTab === 'overview' ? 'Back (exit confirmation)' : 'Go back to previous tab'}
+              title={activeTab === 'overview' ? 'Exit confirmation' : 'Back'}
+              className="min-w-[44px] min-h-[44px] px-2.5 inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-800/80 border border-slate-700 text-amber-400 hover:bg-slate-700 active:scale-[0.98] transition-all cursor-pointer shrink-0"
+            >
+              <ArrowLeft className="w-5 h-5" />
+              <span className="hidden sm:inline text-xs font-semibold text-white">Back</span>
+            </button>
+
+            {/* CENTER: Centered Title */}
+            <div className="flex-1 min-w-0 flex flex-col items-center justify-center text-center px-1">
+              <h1 className="font-display text-sm sm:text-base font-bold text-white truncate max-w-full">
                 {activeTab === 'overview' ? 'Super Admin Dashboard' : NAV_ITEMS.find((i) => i.id === activeTab)?.label}
               </h1>
+              <span className="text-[10px] font-medium text-amber-400/90 truncate max-w-full leading-tight">
+                TrackMyBus · Platform Owner
+              </span>
             </div>
+
+            {/* RIGHT: Dashboard Button */}
+            <button
+              type="button"
+              onClick={goToSuperDashboard}
+              aria-label="Go to Super Admin Dashboard"
+              title="Dashboard"
+              className={`min-w-[44px] min-h-[44px] px-2.5 inline-flex items-center justify-center gap-1.5 rounded-xl border transition-all active:scale-[0.98] cursor-pointer shrink-0 ${
+                activeTab === 'overview'
+                  ? 'bg-amber-400 border-amber-400 text-slate-950 font-bold'
+                  : 'bg-slate-800/80 border-amber-400/50 text-amber-400 hover:bg-amber-400 hover:text-slate-950'
+              }`}
+            >
+              <LayoutDashboard className="w-5 h-5" />
+              <span className="hidden sm:inline text-xs font-semibold">Dashboard</span>
+            </button>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+
+          {/* Secondary Utility Row */}
+          <div className="px-3 sm:px-4 lg:px-6 pb-2 pt-2 border-t border-slate-800/70 flex items-center justify-end gap-2">
             <button
               type="button"
               onClick={() => {
@@ -1078,7 +1228,7 @@ export function SuperAdminPortal({
                 void loadLogs();
                 void loadRequests();
               }}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-slate-700 bg-slate-800 text-slate-100 hover:bg-slate-700 cursor-pointer"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loadingData ? 'animate-spin' : ''}`} />
               Refresh
@@ -1086,7 +1236,7 @@ export function SuperAdminPortal({
             <button
               type="button"
               onClick={handleLogout}
-              className="lg:hidden px-3 py-1.5 text-xs font-semibold rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50 cursor-pointer"
+              className="lg:hidden px-3 py-1.5 text-xs font-semibold rounded-lg border border-slate-700 text-amber-400 hover:bg-white/10 cursor-pointer"
             >
               Logout
             </button>
@@ -1105,10 +1255,10 @@ export function SuperAdminPortal({
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setActiveTab(item.id)}
+                onClick={() => navigateTab(item.id)}
                 className={`px-3 py-1.5 text-xs font-semibold rounded-lg whitespace-nowrap cursor-pointer inline-flex items-center gap-1.5 ${
                   activeTab === item.id
-                    ? 'bg-[#1D4ED8] text-white'
+                    ? 'bg-[#0F172A] text-amber-400'
                     : 'bg-slate-100 text-slate-700'
                 }`}
               >
@@ -2882,6 +3032,56 @@ export function SuperAdminPortal({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {showExitModal && (
+        <div
+          className="fixed inset-0 z-[100] bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-sm bg-white border border-slate-200 rounded-2xl shadow-2xl overflow-hidden">
+            <div className="bg-[#0F172A] px-5 py-4 flex items-center justify-between">
+              <h2 className="font-display text-sm font-bold text-white">Exit TrackMyBus?</h2>
+              <button
+                type="button"
+                onClick={() => setShowExitModal(false)}
+                aria-label="Close exit dialog"
+                className="p-1.5 text-slate-300 hover:text-white rounded-lg hover:bg-white/10 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-4">
+              <p className="text-xs text-slate-600 leading-relaxed">
+                You are on your Super Admin Dashboard. Your login session will remain active until you explicitly log out.
+              </p>
+              <div className="flex items-center justify-end gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setShowExitModal(false)}
+                  className="px-4 py-2.5 text-xs font-semibold rounded-xl border border-slate-200 text-slate-700 hover:bg-slate-50 cursor-pointer"
+                >
+                  Stay in App
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowExitModal(false);
+                    void import('../lib/nativeNavigation.ts').then(({ exitNativeApp }) => {
+                      const exited = exitNativeApp();
+                      if (!exited) setNotice('You are on your Super Admin Dashboard. Use Logout to sign out.');
+                    });
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold rounded-xl bg-[#0F172A] text-amber-400 hover:bg-slate-800 cursor-pointer"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  Exit App
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

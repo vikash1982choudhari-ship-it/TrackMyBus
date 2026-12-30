@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   AlertTriangle,
+  ArrowLeft,
   BookOpen,
   BusFront,
   CalendarClock,
@@ -43,6 +44,13 @@ import {
   type OtaUpdateStatus,
 } from './lib/otaUpdater.ts';
 import { stopNativeForegroundService } from './lib/nativeLocationBridge.ts';
+import {
+  clearNavState,
+  exitNativeApp,
+  loadNavState,
+  saveNavState,
+  subscribeAndroidBackButton,
+} from './lib/nativeNavigation.ts';
 import { UpdateNoticeBanner } from './components/UpdateNoticeBanner.tsx';
 import { TrackMyBusLogo } from './components/TrackMyBusLogo.tsx';
 import { SplashScreen } from './components/SplashScreen.tsx';
@@ -60,6 +68,7 @@ import { TransportManagerDashboard } from './components/dashboards/TransportMana
 import { PrincipalDashboard } from './components/dashboards/PrincipalDashboard.tsx';
 import { SchoolOwnerDashboard } from './components/dashboards/SchoolOwnerDashboard.tsx';
 import { OfflineStatusBanner } from './components/dashboard/DashboardPrimitives.tsx';
+import { ExitConfirmModal } from './components/dashboard/ExitConfirmModal.tsx';
 import {
   canSwitchToView,
   getAuthorizedSwitchViews,
@@ -128,10 +137,13 @@ function AppInner() {
   const [adminSection, setAdminSection] = useState('dashboard');
   const [showAboutModal, setShowAboutModal] = useState(false);
   const [showChangePassword, setShowChangePassword] = useState(false);
+  const [showExitModal, setShowExitModal] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [mobilePreview, setMobilePreview] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [otaStatus, setOtaStatus] = useState<OtaUpdateStatus>({ kind: 'idle' });
+  const navHistoryRef = useRef<Array<{ portal: PortalView; adminSection: string }>>([]);
+  const navInitializedForRef = useRef<string | null>(null);
 
   // Confirm to Capacitor OTA updater that this bundle mounted cleanly (prevents auto-rollback)
   useEffect(() => {
@@ -332,15 +344,31 @@ function AppInner() {
     }
   }, [authReady, onSuperRoute, effectiveRole]);
 
-  // Route automatically to the authenticated role dashboard
+  // Route automatically to the authenticated role dashboard (restoring last valid section on browser refresh)
   useEffect(() => {
     if (!authReady || !isAuthenticated || !effectiveRole || effectiveRole === 'super_admin') return;
-    setPortal(effectiveRole);
-    setShowAboutModal(false);
-    if (isManagementRole(effectiveRole)) {
-      setAdminSection((prev) => prev || 'dashboard');
+    const sessionKey = effectiveAuthUser?.userId || firebaseUser?.uid || effectiveRole;
+    if (navInitializedForRef.current === sessionKey) return;
+    navInitializedForRef.current = sessionKey;
+    const saved = loadNavState(sessionKey);
+    if (saved && isAllowedAuthRole(saved.portal) && saved.portal !== 'super_admin' && canSwitchToView(effectiveRole, saved.portal as PortalView)) {
+      setPortal(saved.portal as PortalView);
+      const validSection = ADMIN_NAV.some((n) => n.id === saved.adminSection) ? saved.adminSection : 'dashboard';
+      setAdminSection(isManagementRole(effectiveRole) ? validSection : 'dashboard');
+    } else {
+      setPortal(effectiveRole);
+      setAdminSection('dashboard');
     }
-  }, [authReady, isAuthenticated, effectiveRole]);
+    setShowAboutModal(false);
+  }, [authReady, isAuthenticated, effectiveRole, effectiveAuthUser?.userId, firebaseUser?.uid]);
+
+  // Persist current view across browser refreshes (never ends session)
+  useEffect(() => {
+    if (!authReady || !isAuthenticated || !effectiveRole || effectiveRole === 'super_admin') return;
+    const sessionKey = effectiveAuthUser?.userId || firebaseUser?.uid || '';
+    if (!sessionKey) return;
+    saveNavState(sessionKey, { portal, adminSection });
+  }, [authReady, isAuthenticated, effectiveRole, effectiveAuthUser?.userId, firebaseUser?.uid, portal, adminSection]);
 
   // Sync live Firestore counts to the backend so Super Admin overview stays current
   useEffect(() => {
@@ -526,10 +554,142 @@ function AppInner() {
     setOnSuperRoute(false);
   };
 
+  const isAtHomeDashboard =
+    !showAboutModal &&
+    !showChangePassword &&
+    !mobileMenuOpen &&
+    effectiveRole !== null &&
+    portal === effectiveRole &&
+    (!isDashboardPortal || adminSection === 'dashboard');
+
+  const navigateTo = useCallback(
+    (next: { portal?: PortalView; adminSection?: string; showAbout?: boolean; showPassword?: boolean }) => {
+      const nextPortal = next.portal ?? portal;
+      const nextSection = next.adminSection ?? adminSection;
+      const nextAbout = next.showAbout ?? false;
+      const nextPassword = next.showPassword ?? false;
+      const changed =
+        nextPortal !== portal ||
+        nextSection !== adminSection ||
+        nextAbout !== showAboutModal ||
+        nextPassword !== showChangePassword;
+      if (changed) {
+        if (nextPortal !== portal || nextSection !== adminSection) {
+          navHistoryRef.current = [
+            ...navHistoryRef.current.slice(-24),
+            { portal, adminSection },
+          ];
+        }
+        try {
+          window.history.pushState({ tmbInternalNav: true }, '', window.location.href);
+        } catch {
+          // Ignore restricted history state environments
+        }
+      }
+      setPortal(nextPortal);
+      setAdminSection(nextSection);
+      setShowAboutModal(nextAbout);
+      setShowChangePassword(nextPassword);
+      setShowExitModal(false);
+      setMobileMenuOpen(false);
+    },
+    [portal, adminSection, showAboutModal, showChangePassword]
+  );
+
+  const goToDashboard = useCallback(() => {
+    if (!effectiveRole || effectiveRole === 'super_admin') return;
+    navHistoryRef.current = [];
+    setPortal(effectiveRole);
+    setAdminSection('dashboard');
+    setShowAboutModal(false);
+    setShowChangePassword(false);
+    setShowExitModal(false);
+    setMobileMenuOpen(false);
+  }, [effectiveRole]);
+
+  const handleBackNavigation = useCallback(() => {
+    if (mobileMenuOpen) {
+      setMobileMenuOpen(false);
+      return;
+    }
+    if (showExitModal) {
+      setShowExitModal(false);
+      return;
+    }
+    if (showChangePassword && !backendUser?.mustChangePassword) {
+      setShowChangePassword(false);
+      return;
+    }
+    if (showAboutModal) {
+      setShowAboutModal(false);
+      return;
+    }
+    const prev = navHistoryRef.current.pop();
+    if (prev && effectiveRole && canSwitchToView(effectiveRole, prev.portal)) {
+      setPortal(prev.portal);
+      setAdminSection(prev.adminSection);
+      return;
+    }
+    if (effectiveRole && effectiveRole !== 'super_admin') {
+      const onSubSection = isDashboardPortal && adminSection !== 'dashboard';
+      const onSwitchedPortal = portal !== effectiveRole;
+      if (onSubSection || onSwitchedPortal) {
+        setPortal(effectiveRole);
+        setAdminSection('dashboard');
+        return;
+      }
+    }
+    setShowExitModal(true);
+  }, [
+    mobileMenuOpen,
+    showExitModal,
+    showChangePassword,
+    backendUser?.mustChangePassword,
+    showAboutModal,
+    effectiveRole,
+    isDashboardPortal,
+    adminSection,
+    portal,
+  ]);
+
+  const handleBackRef = useRef(handleBackNavigation);
+  handleBackRef.current = handleBackNavigation;
+
+  // Bind Android hardware/system Back button & browser popstate safely while authenticated
+  useEffect(() => {
+    if (!authReady || !isAuthenticated || !effectiveRole || effectiveRole === 'super_admin') return;
+    try {
+      window.history.pushState({ tmbRootGuard: true }, '', window.location.href);
+    } catch {
+      // Ignore restricted history state environments
+    }
+    const onPopState = () => {
+      if (isHiddenSuperAdminRoute()) return;
+      handleBackRef.current();
+      try {
+        window.history.pushState({ tmbRootGuard: true }, '', window.location.href);
+      } catch {
+        // Ignore restricted history state environments
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    const unsubNative = subscribeAndroidBackButton(() => {
+      handleBackRef.current();
+    });
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+      unsubNative();
+    };
+  }, [authReady, isAuthenticated, effectiveRole]);
+
   const handleSecureLogout = async () => {
     setMobileMenuOpen(false);
     setShowAboutModal(false);
     setShowChangePassword(false);
+    setShowExitModal(false);
+    navHistoryRef.current = [];
+    navInitializedForRef.current = null;
+    clearNavState(effectiveAuthUser?.userId || firebaseUser?.uid);
     try {
       await stopNativeForegroundService();
     } catch {
@@ -696,6 +856,19 @@ function AppInner() {
         />
       )}
 
+      {/* Exit Confirmation Modal for Android Back Press on Home Dashboard */}
+      <ExitConfirmModal
+        open={showExitModal}
+        onCancel={() => setShowExitModal(false)}
+        onConfirmExit={() => {
+          setShowExitModal(false);
+          const exited = exitNativeApp();
+          if (!exited) {
+            setToast('You are on your home Dashboard. Use Logout to sign out.');
+          }
+        }}
+      />
+
       {/* Sidebar (Desktop) — Dark Navy Locked Design System */}
       <aside className="hidden lg:flex lg:flex-col lg:w-64 bg-[#0F172A] text-white border-r border-slate-800 shrink-0">
         <div className="h-16 px-4 flex items-center border-b border-slate-800">
@@ -718,8 +891,7 @@ function AppInner() {
                   key={item.id}
                   type="button"
                   onClick={() => {
-                    setAdminSection(item.id);
-                    setShowAboutModal(false);
+                    navigateTo({ adminSection: item.id, showAbout: false });
                   }}
                   className={`w-full flex items-center gap-2.5 px-3 py-2 text-sm font-medium rounded-lg transition-colors cursor-pointer ${
                     active
@@ -767,7 +939,7 @@ function AppInner() {
               )}
               <button
                 type="button"
-                onClick={() => setShowAboutModal(true)}
+                onClick={() => navigateTo({ showAbout: true })}
                 className="w-full flex items-center gap-2 px-3 py-2 text-xs font-medium rounded-lg border border-slate-700 text-slate-200 hover:bg-white/10 cursor-pointer"
               >
                 <Info className="w-3.5 h-3.5 text-amber-400" />
@@ -820,117 +992,161 @@ function AppInner() {
 
       {/* Main Content */}
       <div className="flex-1 min-w-0 flex flex-col">
-        {/* Clean Branded Dark Navy Header */}
-        <header className="h-16 bg-[#0F172A] text-white border-b border-slate-800 px-4 lg:px-8 flex items-center justify-between gap-3 sticky top-0 z-30">
-          <div className="flex items-center gap-3 min-w-0">
+        {/* Clean Mobile-First Dark Navy Header with Left Back, Center Title, Right Dashboard + Safe Area */}
+        <header className="bg-[#0F172A] text-white border-b border-slate-800 sticky top-0 z-30 pt-[env(safe-area-inset-top)]">
+          <div className="h-16 px-2.5 sm:px-4 lg:px-6 flex items-center justify-between gap-2">
+            {/* LEFT: Back Button */}
             <button
               type="button"
-              onClick={() => setMobileMenuOpen((v) => !v)}
-              className="lg:hidden p-2 text-slate-200 rounded-lg hover:bg-white/10 cursor-pointer"
-              aria-label="Toggle menu"
+              onClick={handleBackNavigation}
+              aria-label={isAtHomeDashboard ? 'Back (exit confirmation)' : 'Go back to previous page'}
+              title={isAtHomeDashboard ? 'Exit confirmation' : 'Back'}
+              className="min-w-[44px] min-h-[44px] px-2.5 inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-800/80 border border-slate-700 text-amber-400 hover:bg-slate-700 active:scale-[0.98] transition-all cursor-pointer shrink-0"
             >
-              {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
+              <ArrowLeft className="w-5 h-5" />
+              <span className="hidden sm:inline text-xs font-semibold text-white">Back</span>
             </button>
-            <div className="lg:hidden shrink-0">
-              <TrackMyBusLogo size={32} />
+
+            {/* CENTER: Centered App Name / Page Title */}
+            <div className="flex-1 min-w-0 flex flex-col items-center justify-center text-center px-1">
+              <div className="flex items-center justify-center gap-1.5 min-w-0 max-w-full">
+                <span className="font-display text-sm sm:text-base font-bold text-white truncate">
+                  {showAboutModal
+                    ? `About ${BRAND.name}`
+                    : isDashboardPortal
+                    ? adminSection === 'dashboard'
+                      ? ROLE_LABELS[portal]
+                      : ADMIN_NAV.find((n) => n.id === adminSection)?.label || 'Overview'
+                    : ROLE_LABELS[portal]}
+                </span>
+              </div>
+              <span className="text-[10px] font-medium text-amber-400/90 truncate max-w-full leading-tight">
+                {BRAND.name}
+                {effectiveAuthUser?.schoolName ? ` · ${effectiveAuthUser.schoolName}` : ''}
+              </span>
             </div>
-            <span className="font-display text-base font-semibold text-white truncate">
-              {showAboutModal
-                ? `About ${BRAND.name}`
-                : isDashboardPortal
-                ? adminSection === 'dashboard'
-                  ? ROLE_LABELS[portal]
-                  : ADMIN_NAV.find((n) => n.id === adminSection)?.label || 'Overview'
-                : ROLE_LABELS[portal]}
-            </span>
-          </div>
 
-          <div className="flex items-center gap-2 text-xs shrink-0">
-            {/* Authorized-Only Top Role Switcher (never rendered for unauthorized roles) */}
-            {authorizedSwitchViews.length > 0 && (
-              <select
-                aria-label="Switch authorized dashboard view"
-                value={portal}
-                onChange={(e) => {
-                  const next = e.target.value as PortalView;
-                  if (!canSwitchToView(effectiveRole, next)) return;
-                  setPortal(next);
-                  setShowAboutModal(false);
-                  if (next === 'school_owner' || next === 'principal' || next === 'admin') {
-                    setAdminSection('dashboard');
-                  }
-                }}
-                className="px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-slate-800 border border-slate-700 text-amber-400 focus:outline-none focus:ring-2 focus:ring-amber-400 cursor-pointer max-w-[165px]"
-              >
-                {authorizedSwitchViews.map((opt) => (
-                  <option key={opt.id} value={opt.id} className="bg-[#0F172A] text-white">
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-            )}
-
-            {/* Desktop Mobile-Frame Preview Toggle */}
+            {/* RIGHT: Dashboard Button */}
             <button
               type="button"
-              onClick={() => setMobilePreview((v) => !v)}
-              aria-label={mobilePreview ? 'Switch to full desktop view' : 'Switch to mobile preview frame'}
-              title={mobilePreview ? 'Desktop view' : 'Mobile preview'}
-              className={`hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                mobilePreview
-                  ? 'bg-amber-400 border-amber-400 text-slate-950'
-                  : 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700'
+              onClick={goToDashboard}
+              aria-label="Go to Dashboard"
+              title="Dashboard"
+              className={`min-w-[44px] min-h-[44px] px-2.5 inline-flex items-center justify-center gap-1.5 rounded-xl border transition-all active:scale-[0.98] cursor-pointer shrink-0 ${
+                isAtHomeDashboard
+                  ? 'bg-amber-400 border-amber-400 text-slate-950 font-bold'
+                  : 'bg-slate-800/80 border-amber-400/50 text-amber-400 hover:bg-amber-400 hover:text-slate-950'
               }`}
             >
-              {mobilePreview ? <Monitor className="w-3.5 h-3.5" /> : <Smartphone className="w-3.5 h-3.5" />}
-              <span>{mobilePreview ? 'Desktop' : 'Mobile'}</span>
+              <LayoutDashboard className="w-5 h-5" />
+              <span className="hidden sm:inline text-xs font-semibold">Dashboard</span>
             </button>
+          </div>
 
-            <span className="hidden xl:inline font-medium text-slate-300 truncate max-w-[200px]">
-              {effectiveAuthUser?.schoolName
-                ? `${effectiveAuthUser.schoolName}${effectiveAuthUser.schoolCode ? ` (${effectiveAuthUser.schoolCode})` : ''}`
-                : data.school?.name || BRAND.tagline}
-            </span>
-            {backendUser && (
+          {/* Compact Secondary Toolbar (Menu, Role Switcher, Account Controls — never crowds main header) */}
+          <div className="px-3 sm:px-4 lg:px-6 pb-2.5 flex items-center justify-between gap-2 text-xs border-t border-slate-800/70 pt-2">
+            <div className="flex items-center gap-2 min-w-0">
               <button
                 type="button"
-                onClick={() => setShowChangePassword(true)}
-                aria-label="Change Password"
-                title="Change Password"
-                className="p-2 text-slate-300 hover:text-amber-400 hover:bg-white/10 rounded-lg transition-colors cursor-pointer"
+                onClick={() => setMobileMenuOpen((v) => !v)}
+                className="lg:hidden inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-200 hover:bg-slate-700 cursor-pointer shrink-0"
+                aria-label="Toggle menu"
               >
-                <KeyRound className="w-4 h-4" />
+                {mobileMenuOpen ? <X className="w-4 h-4" /> : <Menu className="w-4 h-4" />}
+                <span className="font-medium">Menu</span>
               </button>
-            )}
-            <button
-              type="button"
-              onClick={() => {
-                if (isDashboardPortal && isAdminSession) {
-                  setAdminSection('about');
-                  setShowAboutModal(false);
-                } else {
-                  setShowAboutModal((v) => !v);
-                }
-              }}
-              aria-label={`About ${BRAND.name}`}
-              title={`About ${BRAND.name}`}
-              className="p-2 text-slate-300 hover:text-amber-400 hover:bg-white/10 rounded-lg transition-colors cursor-pointer"
-            >
-              <Info className="w-4 h-4" />
-            </button>
-            <button
-              type="button"
-              onClick={handleSecureLogout}
-              className="lg:hidden px-3 py-1.5 text-xs font-medium text-amber-400 border border-slate-700 rounded-lg cursor-pointer hover:bg-white/10"
-            >
-              Logout
-            </button>
+
+              {/* Authorized-Only Top Role Switcher (never rendered for unauthorized roles) */}
+              {authorizedSwitchViews.length > 0 && (
+                <select
+                  aria-label="Switch authorized dashboard view"
+                  value={portal}
+                  onChange={(e) => {
+                    const next = e.target.value as PortalView;
+                    if (!canSwitchToView(effectiveRole, next)) return;
+                    navigateTo({
+                      portal: next,
+                      adminSection:
+                        next === 'school_owner' || next === 'principal' || next === 'admin'
+                          ? 'dashboard'
+                          : adminSection,
+                      showAbout: false,
+                    });
+                  }}
+                  className="px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-slate-800 border border-slate-700 text-amber-400 focus:outline-none focus:ring-2 focus:ring-amber-400 cursor-pointer max-w-[165px] truncate"
+                >
+                  {authorizedSwitchViews.map((opt) => (
+                    <option key={opt.id} value={opt.id} className="bg-[#0F172A] text-white">
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              <span className="hidden lg:inline font-medium text-slate-400 truncate max-w-[260px]">
+                {effectiveAuthUser?.schoolName
+                  ? `${effectiveAuthUser.schoolName}${effectiveAuthUser.schoolCode ? ` (${effectiveAuthUser.schoolCode})` : ''}`
+                  : data.school?.name || BRAND.tagline}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              {/* Desktop Mobile-Frame Preview Toggle */}
+              <button
+                type="button"
+                onClick={() => setMobilePreview((v) => !v)}
+                aria-label={mobilePreview ? 'Switch to full desktop view' : 'Switch to mobile preview frame'}
+                title={mobilePreview ? 'Desktop view' : 'Mobile preview'}
+                className={`hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                  mobilePreview
+                    ? 'bg-amber-400 border-amber-400 text-slate-950'
+                    : 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700'
+                }`}
+              >
+                {mobilePreview ? <Monitor className="w-3.5 h-3.5" /> : <Smartphone className="w-3.5 h-3.5" />}
+                <span>{mobilePreview ? 'Desktop' : 'Mobile'}</span>
+              </button>
+
+              {backendUser && (
+                <button
+                  type="button"
+                  onClick={() => setShowChangePassword(true)}
+                  aria-label="Change Password"
+                  title="Change Password"
+                  className="p-1.5 text-slate-300 hover:text-amber-400 hover:bg-white/10 rounded-lg transition-colors cursor-pointer"
+                >
+                  <KeyRound className="w-4 h-4" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  if (isDashboardPortal && isAdminSession) {
+                    navigateTo({ adminSection: 'about', showAbout: false });
+                  } else {
+                    navigateTo({ showAbout: !showAboutModal });
+                  }
+                }}
+                aria-label={`About ${BRAND.name}`}
+                title={`About ${BRAND.name}`}
+                className="p-1.5 text-slate-300 hover:text-amber-400 hover:bg-white/10 rounded-lg transition-colors cursor-pointer"
+              >
+                <Info className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={handleSecureLogout}
+                className="lg:hidden px-2.5 py-1.5 text-xs font-semibold text-amber-400 border border-slate-700 rounded-lg cursor-pointer hover:bg-white/10"
+              >
+                Logout
+              </button>
+            </div>
           </div>
         </header>
 
         {/* Mobile Drawer */}
         {mobileMenuOpen && (
-          <div className="lg:hidden bg-white border-b border-slate-200 p-4 space-y-3">
+          <div className="lg:hidden bg-white border-b border-slate-200 p-4 space-y-3 shadow-sm">
             <div className="pb-2 border-b border-slate-100 flex items-center justify-between gap-2">
               <TrackMyBusLogo size={34} withWordmark showTagline />
               <span className="text-[11px] font-medium text-slate-500">{effectiveSubtitle}</span>
@@ -942,9 +1158,7 @@ function AppInner() {
                     key={item.id}
                     type="button"
                     onClick={() => {
-                      setAdminSection(item.id);
-                      setShowAboutModal(false);
-                      setMobileMenuOpen(false);
+                      navigateTo({ adminSection: item.id, showAbout: false });
                     }}
                     className={`text-left px-3 py-2 text-xs font-medium rounded-lg ${
                       adminSection === item.id && !showAboutModal
@@ -973,8 +1187,7 @@ function AppInner() {
                 <button
                   type="button"
                   onClick={() => {
-                    setShowAboutModal(true);
-                    setMobileMenuOpen(false);
+                    navigateTo({ showAbout: true });
                   }}
                   className="text-left px-3 py-2 text-xs font-medium rounded-lg bg-slate-50 text-slate-700"
                 >
@@ -1024,7 +1237,7 @@ function AppInner() {
         >
           {showAboutModal ? (
             <AboutView
-              onBack={() => setShowAboutModal(false)}
+              onBack={handleBackNavigation}
               onReplaySplash={handleReplaySplash}
             />
           ) : firebaseUser && data.loading ? (
@@ -1047,7 +1260,7 @@ function AppInner() {
                   livePackets={socket.liveBuses}
                   settings={data.settings}
                   mobilePreview={mobilePreview}
-                  onNavigateSection={setAdminSection}
+                  onNavigateSection={(sec) => navigateTo({ adminSection: sec, showAbout: false })}
                   onSendBroadcast={async (title, message, audience) => {
                     await data.createNotification({
                       type: 'admin_broadcast',
@@ -1071,7 +1284,7 @@ function AppInner() {
                   livePackets={socket.liveBuses}
                   settings={data.settings}
                   mobilePreview={mobilePreview}
-                  onNavigateSection={setAdminSection}
+                  onNavigateSection={(sec) => navigateTo({ adminSection: sec, showAbout: false })}
                   onUpdateAlert={data.updateAlertStatus}
                   onSendBroadcast={async (title, message, audience) => {
                     await data.createNotification({
@@ -1097,7 +1310,7 @@ function AppInner() {
                   livePackets={socket.liveBuses}
                   settings={data.settings}
                   mobilePreview={mobilePreview}
-                  onNavigateSection={setAdminSection}
+                  onNavigateSection={(sec) => navigateTo({ adminSection: sec, showAbout: false })}
                   onUpdateAlert={data.updateAlertStatus}
                   onSendBroadcast={async (title, message, audience) => {
                     await data.createNotification({
@@ -1168,8 +1381,11 @@ function AppInner() {
                 onRevokeQr={data.revokeQrToken}
                 onAddParent={data.addParent}
                 onAddBus={data.addBus}
+                onUpdateBus={data.updateBus}
                 onAddStop={data.addStop}
+                onUpdateStop={data.updateStop}
                 onAddRoute={data.addRoute}
+                onUpdateRoute={data.updateRoute}
                 onAddStaff={data.addStaffMember}
                 onCreateTrip={data.createTrip}
                 onManualCorrect={data.manualCorrectAttendance}

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import {
   Download,
+  Pencil,
   Plus,
   QrCode,
   Send,
@@ -54,10 +55,13 @@ interface AdminManagementProps {
   onRevokeQr: (token: QrToken, reason: string) => Promise<void>;
   onAddParent: (data: any) => Promise<void>;
   onAddBus: (data: any) => Promise<void>;
+  onUpdateBus?: (busId: string, patch: Partial<Bus>) => Promise<void>;
   onDeleteBus?: (busId: string) => Promise<void>;
   onAddStop: (data: any) => Promise<void>;
+  onUpdateStop?: (stopId: string, patch: Partial<Stop>) => Promise<void>;
   onDeleteStop?: (stopId: string) => Promise<void>;
   onAddRoute: (data: any) => Promise<void>;
+  onUpdateRoute?: (routeId: string, patch: Partial<Route>) => Promise<void>;
   onDeleteRoute?: (routeId: string) => Promise<void>;
   onAddStaff: (kind: 'driver' | 'conductor' | 'school_staff', data: Record<string, string>) => Promise<void>;
   onCreateTrip: (data: any) => Promise<void>;
@@ -75,6 +79,13 @@ export function AdminManagement(props: AdminManagementProps) {
   const [reassignTarget, setReassignTarget] = useState<Student | null>(null);
   const [editStudentTarget, setEditStudentTarget] = useState<Student | null>(null);
   const [editStudentForm, setEditStudentForm] = useState({ fullName: '', admissionNo: '', grade: '', section: '', parentId: '' });
+  const [editBusTarget, setEditBusTarget] = useState<Bus | null>(null);
+  const [editBusForm, setEditBusForm] = useState({ busNumber: '', registrationNo: '', capacity: '40', model: '', routeId: '', status: 'active' as Bus['status'] });
+  const [editStopTarget, setEditStopTarget] = useState<Stop | null>(null);
+  const [editStopForm, setEditStopForm] = useState({ code: '', name: '', landmark: '', lat: '', lng: '', scheduledMorningTime: '', scheduledAfternoonTime: '' });
+  const [editRouteTarget, setEditRouteTarget] = useState<Route | null>(null);
+  const [editRouteForm, setEditRouteForm] = useState({ code: '', name: '', shift: 'both' as Route['shift'], status: 'active' as Route['status'], stopIds: [] as string[] });
+  const [savingFleet, setSavingFleet] = useState(false);
 
   // Forms
   const [stuForm, setStuForm] = useState({ admissionNo: '', fullName: '', grade: 'Grade 5', section: 'A', parentId: '', busId: '', routeId: '', pickupStopId: '', dropStopId: '' });
@@ -422,8 +433,29 @@ export function AdminManagement(props: AdminManagementProps) {
                       >
                         {assignedCount}/{b.capacity} seats
                       </span>
+                      {props.onUpdateBus && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditBusTarget(b);
+                            setEditBusForm({
+                              busNumber: b.busNumber || '',
+                              registrationNo: b.registrationNo || '',
+                              capacity: String(b.capacity || 40),
+                              model: b.model || '',
+                              routeId: b.routeId || '',
+                              status: b.status || 'active',
+                            });
+                          }}
+                          aria-label={`Edit ${b.busNumber}`}
+                          title="Edit bus"
+                          className="p-1.5 text-slate-600 hover:text-[#1D4ED8] hover:bg-blue-50 rounded cursor-pointer"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                       {props.onDeleteBus && (
-                        <button type="button" onClick={() => void props.onDeleteBus?.(b.id)} aria-label={`Delete ${b.busNumber}`} className="p-1 text-red-600 hover:bg-red-50 rounded cursor-pointer">
+                        <button type="button" onClick={() => void props.onDeleteBus?.(b.id)} aria-label={`Delete ${b.busNumber}`} className="p-1.5 text-red-600 hover:bg-red-50 rounded cursor-pointer">
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
                       )}
@@ -460,15 +492,39 @@ export function AdminManagement(props: AdminManagementProps) {
             <div className="divide-y divide-slate-100 text-xs pt-2 max-h-64 overflow-y-auto">
               {props.stops.map((s) => (
                 <div key={s.id} className="py-2 flex items-center justify-between gap-2">
-                  <div>
-                    <div className="font-medium text-slate-900">{s.code} · {s.name}</div>
+                  <div className="min-w-0">
+                    <div className="font-medium text-slate-900 truncate">{s.code} · {s.name}</div>
                     <div className="font-mono text-slate-500">{s.lat.toFixed(4)}, {s.lng.toFixed(4)}</div>
                   </div>
-                  {props.onDeleteStop && (
-                    <button type="button" onClick={() => void props.onDeleteStop?.(s.id)} aria-label={`Delete ${s.name}`} className="p-1 text-red-600 hover:bg-red-50 rounded cursor-pointer">
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  )}
+                  <div className="flex items-center gap-1 shrink-0">
+                    {props.onUpdateStop && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditStopTarget(s);
+                          setEditStopForm({
+                            code: s.code || '',
+                            name: s.name || '',
+                            landmark: s.landmark || '',
+                            lat: String(s.lat),
+                            lng: String(s.lng),
+                            scheduledMorningTime: s.scheduledMorningTime || '',
+                            scheduledAfternoonTime: s.scheduledAfternoonTime || '',
+                          });
+                        }}
+                        aria-label={`Edit ${s.name}`}
+                        title="Edit stop"
+                        className="p-1.5 text-slate-600 hover:text-[#1D4ED8] hover:bg-blue-50 rounded cursor-pointer"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                    {props.onDeleteStop && (
+                      <button type="button" onClick={() => void props.onDeleteStop?.(s.id)} aria-label={`Delete ${s.name}`} className="p-1.5 text-red-600 hover:bg-red-50 rounded cursor-pointer">
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
                 </div>
               ))}
             </div>
@@ -501,15 +557,37 @@ export function AdminManagement(props: AdminManagementProps) {
             <div className="divide-y divide-slate-100 text-xs pt-2">
               {props.routes.map((r) => (
                 <div key={r.id} className="py-2 flex items-center justify-between gap-2">
-                  <div>
-                    <div className="font-medium text-slate-900">{r.code} · {r.name}</div>
+                  <div className="min-w-0">
+                    <div className="font-medium text-slate-900 truncate">{r.code} · {r.name}</div>
                     <div className="text-slate-500">{r.stopIds.length} stops · {r.shift}</div>
                   </div>
-                  {props.onDeleteRoute && (
-                    <button type="button" onClick={() => void props.onDeleteRoute?.(r.id)} aria-label={`Delete ${r.code}`} className="p-1 text-red-600 hover:bg-red-50 rounded cursor-pointer">
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  )}
+                  <div className="flex items-center gap-1 shrink-0">
+                    {props.onUpdateRoute && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditRouteTarget(r);
+                          setEditRouteForm({
+                            code: r.code || '',
+                            name: r.name || '',
+                            shift: r.shift || 'both',
+                            status: r.status || 'active',
+                            stopIds: Array.isArray(r.stopIds) ? [...r.stopIds] : [],
+                          });
+                        }}
+                        aria-label={`Edit ${r.code}`}
+                        title="Edit route"
+                        className="p-1.5 text-slate-600 hover:text-[#1D4ED8] hover:bg-blue-50 rounded cursor-pointer"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                    {props.onDeleteRoute && (
+                      <button type="button" onClick={() => void props.onDeleteRoute?.(r.id)} aria-label={`Delete ${r.code}`} className="p-1.5 text-red-600 hover:bg-red-50 rounded cursor-pointer">
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
                 </div>
               ))}
             </div>
@@ -928,6 +1006,248 @@ export function AdminManagement(props: AdminManagementProps) {
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Edit Bus Modal */}
+      {editBusTarget && props.onUpdateBus && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setSavingFleet(true);
+              try {
+                await props.onUpdateBus?.(editBusTarget.id, {
+                  busNumber: editBusForm.busNumber,
+                  registrationNo: editBusForm.registrationNo,
+                  capacity: Number(editBusForm.capacity),
+                  model: editBusForm.model,
+                  routeId: editBusForm.routeId,
+                  status: editBusForm.status,
+                });
+                setEditBusTarget(null);
+                flash(`Updated bus ${editBusForm.busNumber.toUpperCase()}.`);
+              } catch (err) {
+                fail(err);
+              } finally {
+                setSavingFleet(false);
+              }
+            }}
+            className="w-full max-w-md bg-white rounded-2xl border border-slate-200 shadow-xl p-6 space-y-4"
+          >
+            <h3 className="font-display text-base font-bold text-slate-900">Edit Bus</h3>
+            <div className="space-y-3 text-xs">
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Bus Number</label>
+                <input required value={editBusForm.busNumber} onChange={(e) => setEditBusForm((f) => ({ ...f, busNumber: e.target.value }))} className="w-full px-3 py-2 border border-slate-200 rounded-lg" />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Registration No</label>
+                <input required value={editBusForm.registrationNo} onChange={(e) => setEditBusForm((f) => ({ ...f, registrationNo: e.target.value }))} className="w-full px-3 py-2 border border-slate-200 rounded-lg" />
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block font-semibold text-slate-600 mb-1">Capacity</label>
+                  <input required type="number" min="5" max="120" value={editBusForm.capacity} onChange={(e) => setEditBusForm((f) => ({ ...f, capacity: e.target.value }))} className="w-full px-3 py-2 border border-slate-200 rounded-lg" />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-600 mb-1">Status</label>
+                  <select value={editBusForm.status} onChange={(e) => setEditBusForm((f) => ({ ...f, status: e.target.value as Bus['status'] }))} className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white">
+                    <option value="active">Active</option>
+                    <option value="idle">Idle</option>
+                    <option value="maintenance">Maintenance</option>
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Model</label>
+                <input value={editBusForm.model} onChange={(e) => setEditBusForm((f) => ({ ...f, model: e.target.value }))} className="w-full px-3 py-2 border border-slate-200 rounded-lg" />
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Assigned Route</label>
+                <select value={editBusForm.routeId} onChange={(e) => setEditBusForm((f) => ({ ...f, routeId: e.target.value }))} className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white">
+                  <option value="">Unassigned</option>
+                  {props.routes.map((r) => (
+                    <option key={r.id} value={r.id}>{r.code} · {r.name}</option>
+                  ))}
+                </select>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" onClick={() => setEditBusTarget(null)} className="px-4 py-2 text-xs border border-slate-200 rounded-lg cursor-pointer">Cancel</button>
+              <button type="submit" disabled={savingFleet} className="px-4 py-2 text-xs font-semibold bg-[#0F172A] text-amber-400 rounded-lg cursor-pointer disabled:opacity-60">
+                {savingFleet ? 'Saving...' : 'Save Changes'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Edit Stop Modal */}
+      {editStopTarget && props.onUpdateStop && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setSavingFleet(true);
+              try {
+                await props.onUpdateStop?.(editStopTarget.id, {
+                  code: editStopForm.code,
+                  name: editStopForm.name,
+                  landmark: editStopForm.landmark,
+                  lat: Number(editStopForm.lat),
+                  lng: Number(editStopForm.lng),
+                  scheduledMorningTime: editStopForm.scheduledMorningTime,
+                  scheduledAfternoonTime: editStopForm.scheduledAfternoonTime,
+                });
+                setEditStopTarget(null);
+                flash(`Updated stop ${editStopForm.name}.`);
+              } catch (err) {
+                fail(err);
+              } finally {
+                setSavingFleet(false);
+              }
+            }}
+            className="w-full max-w-md bg-white rounded-2xl border border-slate-200 shadow-xl p-6 space-y-4"
+          >
+            <h3 className="font-display text-base font-bold text-slate-900">Edit Bus Stop</h3>
+            <div className="space-y-3 text-xs">
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <label className="block font-semibold text-slate-600 mb-1">Code</label>
+                  <input required value={editStopForm.code} onChange={(e) => setEditStopForm((f) => ({ ...f, code: e.target.value }))} className="w-full px-3 py-2 border border-slate-200 rounded-lg" />
+                </div>
+                <div className="col-span-2">
+                  <label className="block font-semibold text-slate-600 mb-1">Stop Name</label>
+                  <input required value={editStopForm.name} onChange={(e) => setEditStopForm((f) => ({ ...f, name: e.target.value }))} className="w-full px-3 py-2 border border-slate-200 rounded-lg" />
+                </div>
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Landmark</label>
+                <input value={editStopForm.landmark} onChange={(e) => setEditStopForm((f) => ({ ...f, landmark: e.target.value }))} className="w-full px-3 py-2 border border-slate-200 rounded-lg" />
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block font-semibold text-slate-600 mb-1">Latitude</label>
+                  <input required type="number" step="any" value={editStopForm.lat} onChange={(e) => setEditStopForm((f) => ({ ...f, lat: e.target.value }))} className="w-full px-3 py-2 font-mono border border-slate-200 rounded-lg" />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-600 mb-1">Longitude</label>
+                  <input required type="number" step="any" value={editStopForm.lng} onChange={(e) => setEditStopForm((f) => ({ ...f, lng: e.target.value }))} className="w-full px-3 py-2 font-mono border border-slate-200 rounded-lg" />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block font-semibold text-slate-600 mb-1">Morning Time</label>
+                  <input placeholder="07:15" value={editStopForm.scheduledMorningTime} onChange={(e) => setEditStopForm((f) => ({ ...f, scheduledMorningTime: e.target.value }))} className="w-full px-3 py-2 border border-slate-200 rounded-lg" />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-600 mb-1">Afternoon Time</label>
+                  <input placeholder="14:20" value={editStopForm.scheduledAfternoonTime} onChange={(e) => setEditStopForm((f) => ({ ...f, scheduledAfternoonTime: e.target.value }))} className="w-full px-3 py-2 border border-slate-200 rounded-lg" />
+                </div>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" onClick={() => setEditStopTarget(null)} className="px-4 py-2 text-xs border border-slate-200 rounded-lg cursor-pointer">Cancel</button>
+              <button type="submit" disabled={savingFleet} className="px-4 py-2 text-xs font-semibold bg-[#0F172A] text-amber-400 rounded-lg cursor-pointer disabled:opacity-60">
+                {savingFleet ? 'Saving...' : 'Save Changes'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Edit Route Modal */}
+      {editRouteTarget && props.onUpdateRoute && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setSavingFleet(true);
+              try {
+                await props.onUpdateRoute?.(editRouteTarget.id, {
+                  code: editRouteForm.code,
+                  name: editRouteForm.name,
+                  shift: editRouteForm.shift,
+                  status: editRouteForm.status,
+                  stopIds: editRouteForm.stopIds,
+                });
+                setEditRouteTarget(null);
+                flash(`Updated route ${editRouteForm.code.toUpperCase()}.`);
+              } catch (err) {
+                fail(err);
+              } finally {
+                setSavingFleet(false);
+              }
+            }}
+            className="w-full max-w-md bg-white rounded-2xl border border-slate-200 shadow-xl p-6 space-y-4 max-h-[90vh] overflow-y-auto"
+          >
+            <h3 className="font-display text-base font-bold text-slate-900">Edit Route</h3>
+            <div className="space-y-3 text-xs">
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <label className="block font-semibold text-slate-600 mb-1">Code</label>
+                  <input required value={editRouteForm.code} onChange={(e) => setEditRouteForm((f) => ({ ...f, code: e.target.value }))} className="w-full px-3 py-2 border border-slate-200 rounded-lg" />
+                </div>
+                <div className="col-span-2">
+                  <label className="block font-semibold text-slate-600 mb-1">Route Name</label>
+                  <input required value={editRouteForm.name} onChange={(e) => setEditRouteForm((f) => ({ ...f, name: e.target.value }))} className="w-full px-3 py-2 border border-slate-200 rounded-lg" />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block font-semibold text-slate-600 mb-1">Shift</label>
+                  <select value={editRouteForm.shift} onChange={(e) => setEditRouteForm((f) => ({ ...f, shift: e.target.value as Route['shift'] }))} className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white">
+                    <option value="both">Morning & Afternoon</option>
+                    <option value="morning">Morning Only</option>
+                    <option value="afternoon">Afternoon Only</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-600 mb-1">Status</label>
+                  <select value={editRouteForm.status} onChange={(e) => setEditRouteForm((f) => ({ ...f, status: e.target.value as Route['status'] }))} className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white">
+                    <option value="active">Active</option>
+                    <option value="inactive">Inactive</option>
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label className="block font-semibold text-slate-600 mb-1">Stops on Route ({editRouteForm.stopIds.length})</label>
+                <div className="max-h-40 overflow-y-auto border border-slate-200 rounded-lg divide-y divide-slate-100">
+                  {props.stops.length === 0 ? (
+                    <div className="p-3 text-slate-500">No stops registered yet.</div>
+                  ) : (
+                    props.stops.map((st) => {
+                      const checked = editRouteForm.stopIds.includes(st.id);
+                      return (
+                        <label key={st.id} className="flex items-center gap-2 px-3 py-2 hover:bg-slate-50 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              setEditRouteForm((f) => ({
+                                ...f,
+                                stopIds: e.target.checked
+                                  ? [...f.stopIds, st.id].slice(0, 30)
+                                  : f.stopIds.filter((id) => id !== st.id),
+                              }));
+                            }}
+                          />
+                          <span className="truncate">{st.code} · {st.name}</span>
+                        </label>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" onClick={() => setEditRouteTarget(null)} className="px-4 py-2 text-xs border border-slate-200 rounded-lg cursor-pointer">Cancel</button>
+              <button type="submit" disabled={savingFleet} className="px-4 py-2 text-xs font-semibold bg-[#0F172A] text-amber-400 rounded-lg cursor-pointer disabled:opacity-60">
+                {savingFleet ? 'Saving...' : 'Save Changes'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
     </div>
