@@ -151,7 +151,7 @@ class TrackMyBusLocationService : Service(), LocationListener {
             if (locationManager?.isProviderEnabled(LocationManager.GPS_PROVIDER) == true) {
                 locationManager?.requestLocationUpdates(
                     LocationManager.GPS_PROVIDER,
-                    4000L,
+                    5000L,
                     5f,
                     this,
                     Looper.getMainLooper()

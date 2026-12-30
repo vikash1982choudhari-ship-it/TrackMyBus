@@ -312,6 +312,25 @@ export function createGpsRelayHub(onRecordUpdated?: (record: LiveGpsBusRecord) =
       return;
     }
 
+    // Prevent a driver from overwriting another driver's actively broadcasting bus in the same school
+    if (caller.role === 'driver') {
+      const existing = records.get(stateKey(targetSchoolId, parsed.data.busId));
+      const existingAgeMs = existing ? Date.now() - Date.parse(existing.serverReceivedAt || existing.updatedAt) : Infinity;
+      const isActivelyOwnedByAnother =
+        Boolean(existing) &&
+        Boolean(existing?.updatedByUserId) &&
+        existing?.updatedByUserId !== caller.displayUserId &&
+        (existing?.driverState === 'active' || existing?.driverState === 'background') &&
+        existing?.status !== 'completed' &&
+        existingAgeMs < 10 * 60 * 1000;
+      if (isActivelyOwnedByAnother) {
+        res.status(403).json({
+          error: 'Another driver is actively broadcasting GPS for this bus.',
+        });
+        return;
+      }
+    }
+
     const record = ingestUpdate({
       ...parsed.data,
       schoolId: targetSchoolId,

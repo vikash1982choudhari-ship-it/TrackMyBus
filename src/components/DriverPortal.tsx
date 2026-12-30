@@ -239,6 +239,7 @@ export function DriverPortal({
   const [activeDelegation, setActiveDelegation] = useState<ConductorDelegation | null>(null);
   const [deviationMeters, setDeviationMeters] = useState<number | null>(null);
   const [lastStopEventMsg, setLastStopEventMsg] = useState<string>('');
+  const [gpsSignalLost, setGpsSignalLost] = useState<boolean>(false);
   const [, setClockTick] = useState(0);
 
   const locationProviderRef = useRef<BrowserGeolocationProvider | null>(null);
@@ -246,6 +247,9 @@ export function DriverPortal({
   const voiceEnabledRef = useRef<boolean>(voiceEnabled);
   const lastDbWriteRef = useRef<number>(0);
   const lastRealSendRef = useRef<number>(0);
+  const lastFixReceivedAtRef = useRef<number>(0);
+  const signalLostReportedRef = useRef<boolean>(false);
+  const lowBatteryRef = useRef<boolean>(false);
   const firstRealFixRef = useRef<boolean>(true);
   const gpsActiveRef = useRef<boolean>(false);
   const wakeLockRef = useRef<WakeLockSentinelLike | null>(null);
@@ -283,6 +287,59 @@ export function DriverPortal({
       setSelectedTripId(trips[0].id);
     }
   }, [trips, selectedTripId]);
+
+  // Monitor optional Battery Status API so GPS cadence relaxes to 10s when battery < 20%
+  useEffect(() => {
+    const nav = navigator as Navigator & {
+      getBattery?: () => Promise<{
+        level: number;
+        charging: boolean;
+        addEventListener: (ev: string, fn: () => void) => void;
+        removeEventListener: (ev: string, fn: () => void) => void;
+      }>;
+    };
+    if (typeof nav.getBattery !== 'function') return;
+    let disposed = false;
+    let batRef: Awaited<ReturnType<NonNullable<typeof nav.getBattery>>> | null = null;
+    const syncBattery = () => {
+      if (!batRef) return;
+      lowBatteryRef.current = !batRef.charging && batRef.level <= 0.2;
+    };
+    void nav.getBattery().then((bat) => {
+      if (disposed) return;
+      batRef = bat;
+      syncBattery();
+      bat.addEventListener('levelchange', syncBattery);
+      bat.addEventListener('chargingchange', syncBattery);
+    }).catch(() => {});
+    return () => {
+      disposed = true;
+      batRef?.removeEventListener('levelchange', syncBattery);
+      batRef?.removeEventListener('chargingchange', syncBattery);
+    };
+  }, []);
+
+  // Honest GPS Signal Lost watchdog (active foreground tracking with no fix for >= 35s)
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (!gpsActiveRef.current || document.visibilityState !== 'visible') return;
+      if (lastFixReceivedAtRef.current <= 0) return;
+      const silentMs = Date.now() - lastFixReceivedAtRef.current;
+      if (silentMs >= 35_000) {
+        if (!signalLostReportedRef.current) {
+          signalLostReportedRef.current = true;
+          setGpsSignalLost(true);
+          setStatusMessage('GPS signal lost (>35s since last fix). Move to an open area or check phone Location settings.');
+          if (busRef.current) {
+            void reportDriverState?.(busRef.current.id, 'gps_off', {
+              tripId: activeTripRef.current?.id,
+            });
+          }
+        }
+      }
+    }, 10_000);
+    return () => window.clearInterval(timer);
+  }, [reportDriverState]);
 
   useEffect(() => {
     void locationProviderRef.current?.checkPermission().then(setPermissionState);
@@ -421,7 +478,10 @@ export function DriverPortal({
       if (!trip || !targetBus) return;
 
       const nowMs = Date.now();
-      if (!opts.resetTrail && nowMs - lastRealSendRef.current < 1200) {
+      // Adaptive 5–10s GPS send interval based on speed and battery level (always send first fix or stop arrival immediately)
+      const forceSend = Boolean(opts.resetTrail) || typeof opts.nextStopIndex === 'number';
+      const adaptiveIntervalMs = lowBatteryRef.current || speedKmh < 2 ? 10_000 : speedKmh < 15 ? 7_000 : 5_000;
+      if (!forceSend && nowMs - lastRealSendRef.current < adaptiveIntervalMs) {
         return;
       }
       lastRealSendRef.current = nowMs;
@@ -530,6 +590,9 @@ export function DriverPortal({
       setNativeStatus((prev) => ({ ...prev, active: false }));
       await releaseWakeLock();
       setGpsStatus('stopped');
+      lastFixReceivedAtRef.current = 0;
+      signalLostReportedRef.current = false;
+      setGpsSignalLost(false);
       setWentBackgroundAt(null);
       if (notifyServer && busRef.current) {
         await reportDriverState?.(busRef.current.id, 'stopped', {
@@ -566,13 +629,18 @@ export function DriverPortal({
 
     locationProviderRef.current?.startWatching({
       onFix: (fix) => {
+        lastFixReceivedAtRef.current = Date.now();
+        if (signalLostReportedRef.current) {
+          signalLostReportedRef.current = false;
+          setGpsSignalLost(false);
+        }
         setPermissionState('granted');
         setGpsErrorMsg('');
         setLastRealFix(fix);
         setFixCount((c) => c + 1);
         setGpsStatus(document.visibilityState === 'hidden' ? 'background_paused' : 'active');
         setStatusMessage(
-          `LIVE MOBILE GPS — Lat ${fix.lat.toFixed(6)}, Lng ${fix.lng.toFixed(6)} (±${fix.accuracyMeters ?? '?'} m). Syncing in real time.`
+          `LIVE MOBILE GPS — Lat ${fix.lat.toFixed(6)}, Lng ${fix.lng.toFixed(6)} (±${fix.accuracyMeters ?? '?'} m). Syncing every 5–10s.`
         );
         const isFirst = firstRealFixRef.current;
         firstRealFixRef.current = false;
@@ -864,6 +932,9 @@ export function DriverPortal({
     offRouteStreakRef.current = 0;
     lastDeviationAlertAtRef.current = 0;
     setDeviationMeters(null);
+    lastFixReceivedAtRef.current = 0;
+    signalLostReportedRef.current = false;
+    setGpsSignalLost(false);
     setGpsStatus('stopped');
 
     const { unresolvedStudents } = rosterSafetySummary;
@@ -1318,7 +1389,16 @@ export function DriverPortal({
           </div>
         </div>
 
-        {/* Route Deviation Alert & Latest Stop Arrival/Departure Confirmation */}
+        {/* Route Deviation, GPS Signal Lost & Latest Stop Arrival/Departure Confirmation */}
+        {gpsSignalLost && (
+          <div className="flex items-start gap-2.5 bg-red-50 border border-red-300 rounded-lg px-3.5 py-2.5 text-xs text-red-900">
+            <AlertTriangle className="w-4 h-4 text-red-700 shrink-0 mt-0.5" />
+            <div>
+              <span className="font-bold">GPS Signal Lost:</span>{' '}
+              No fresh GPS reading for over 35 seconds. Move to an open sky view or confirm Location is ON.
+            </div>
+          </div>
+        )}
         {deviationMeters !== null && (
           <div className="flex items-start gap-2.5 bg-amber-50 border border-amber-300 rounded-lg px-3.5 py-2.5 text-xs text-amber-900">
             <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />

@@ -567,6 +567,15 @@ export function LiveBusMap({
               <span className="text-amber-700 font-medium">Fallback active</span>
             </>
           )}
+          <span aria-hidden="true">·</span>
+          <span className="inline-flex items-center gap-1 text-[11px] text-slate-600">
+            <span className="inline-block w-3 h-0.5 bg-slate-800 rounded" />
+            Planned Route
+          </span>
+          <span className="inline-flex items-center gap-1 text-[11px] text-emerald-700">
+            <span className="inline-block w-3 h-0.5 bg-emerald-600 rounded" />
+            Actual GPS
+          </span>
         </div>
         {effectiveProvider === 'osm' && (
           <div className="flex items-center gap-1.5">
